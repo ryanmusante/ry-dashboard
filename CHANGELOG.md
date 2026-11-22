@@ -3,6 +3,71 @@ Changes for ry-dashboard
 
 Newest first. Versioning is MAJOR.MINOR.PATCH.
 
+1.7.0
+-----
+
+  - profile: track ry-install and ry-verify 7.302.0; no tunable moved, the
+    bump only skips ry-install's NM settle after a failed or refused restart
+  - fix: a Wi-Fi 7 MLO link read 0 dBm, as cfg80211 puts no level in
+    /proc/net/wireless for one; the signal falls back to iw dev link
+  - fix: with logging on, the header's trailing erase cleared the C of REC;
+    the bar is painted first, and REC keeps its cells at every width
+  - header: narrowing drops the clock, then the title, before it clips the
+    panel strip, and a focused THERM no longer abuts the clock
+  - fix: F5, F9-F12 and modified arrows switched panels; the whole escape
+    sequence is read, to its final byte
+  - fix: nproc obeys OMP_NUM_THREADS and affinity, which shrank the CPU count
+    and rows; they follow /sys/devices/system/cpu/online, and the preflight
+    gate drops nproc
+  - fix: a backward wall-clock step stalled the refresh and the rates; both
+    run on /proc/uptime
+  - fix: a VPN's 0.0.0.0/1 route or an unreachable default took the network
+    panel; only a 0.0.0.0/0 route on a real device counts
+  - fix: a pp_dpm read refused during a GPU reset printed bash's read error
+    onto the frame
+  - fix: a log write failing mid-run (directory removed, disk full) ended the
+    TUI under set -e; logging stops with a footer note instead
+  - fix: Ctrl-Z left the shell on the alternate screen, cursor hidden and wrap
+    off; the terminal is restored before the stop and retaken on fg
+  - fix: the amdgpu hwmon was the first by name, so a second AMD GPU could
+    answer for the card; it is read from the card's own PCI device
+  - fix: an error raised under the TUI, such as a log path l cannot create,
+    was wiped by the next frame; it shows in the footer, prints after the
+    restore, and carries the tool's reason in place of its raw message
+  - fix: a bare -- exited 2; it ends the options, as in the pair
+  - fix: a relative XDG_DATA_HOME was used; the XDG spec says to ignore it
+  - thermal: discovery reads k10temp up to temp18 (Tccd16), as registered
+  - help: group options, exit codes, environment and files as the pair has
+    since 7.274.0, within 77 columns
+  - storage: the missing-options hint names the reboot, since ry-install
+    rewrites fstab without remounting
+  - readme: the MLO signal path, the online-CPU list, the boot clock, the
+    header order, which APUs hide amdgpu nodes, the parts with Tdie, the
+    reboot after the fstab rewrite, red counts after a deploy, Ctrl-Z, a
+    failed log write, the GPU's hwmon, --, and a relative XDG_DATA_HOME
+
+
+1.6.0
+-----
+
+  - profile: track ry-install and ry-verify 7.301.0; the pair has deployed
+    the powersave governor since 7.217.0, not performance
+  - fix: nftables.service is a oneshot that reads inactive after a clean
+    load; it now counts when enabled and its last run exited 0
+  - fix: the network panel took the first link with carrier (virbr0 or vnet0
+    before wlan0); it follows the default route, then skips bridges and taps
+  - fix: CPU load counted guest and guest_nice twice; /proc/stat already
+    includes them in user and nice
+  - panels: rates and sizes are 1024-based, so label them KiB/s, MiB/s, MiB,
+    and GiB
+  - cleanup: the hwmon name and GPU vendor reads use read_sysfs, as 1.5.0
+    said every read did
+  - cleanup: the header carries the release date, as the pair's now does
+  - help: name the ry-install/ry-verify pair as the profile baseline
+  - readme: preflight gates and exit-3 causes, red counts, systemd-analyze,
+    the nftables oneshot, the default-route interface, the pair as baseline
+
+
 1.5.0
 -----
 
