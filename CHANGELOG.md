@@ -3,6 +3,40 @@ Changes for ry-dashboard
 
 Newest first. Versioning is MAJOR.MINOR.PATCH.
 
+1.8.0 (2026-12-07)
+------------------
+
+  - Updated the dashboard baseline to ry-install and ry-verify 7.309.0.
+    The README pins both source revisions and identifies the firmware references.
+  - Check persistent enablement, runtime state, absent units and masks with a
+    batched systemd query. Report an unreadable manager or firewall policy as
+    unverified. Check the live nftables input policy on the normal user account.
+  - Track CPU hotplug, incomplete cpufreq data, counter resets, and per-CPU policy
+    differences. Prefer the Strix Halo GPU and keep sensors on its own PCI device.
+  - Recheck link state, clear disconnected Wi-Fi readings and bound optional
+    queries. Resolve the root disk by device number. Show missing fstab options
+    separately from configured options missing on the live ext4 root.
+  - Keep the 15 log fields. Missing readings are now null in JSONL and empty in
+    CSV. Preserve measured zeroes. Lock recordings and validate existing files
+    before append. A recording failure leaves the monitor running.
+  - Draw complete frames, scroll expanded panels with j/k, handle resizes
+    below 60x20, and keep untrusted diagnostic strings on a single line.
+    CPU thermal and socket power references apply to the relevant sensors.
+  - Restore saved terminal settings on quit, interrupt and job suspension.
+    Validate help/version output errors. Launch the executable directly from
+    fish or another shell. The first sample is available without a warm-up wait.
+  - Final audit: distinguish station and MLD signal from the selected channel.
+    Require association evidence for the Wi-Fi policy comparison, and check
+    root fstab for conflicting or duplicate settings. Interpret an unlabeled
+    k10temp temp1 channel as Tctl. Require a reported PPT label for the socket
+    power comparison.
+  - Final audit: stop recording after external truncation or changes to file
+    permissions or link count. Recover from file-size limits during a write and
+    reject sourcing even when the caller's script name is identical.
+  - Validation: Bash 5.0 through 5.3; terminal sessions, resize, suspension,
+    signal exits, CSV/JSONL append and lock handling; hardware and systemd
+    fixtures; minimum-size panels and scrollable detail views.
+
 1.7.0
 -----
 

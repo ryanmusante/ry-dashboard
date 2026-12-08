@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
-# ry-dashboard v1.7.0 (2026-11-21) — CachyOS profile monitor for the Beelink GTR9 Pro (gfx1151)
+# ry-dashboard v1.8.0 (2026-12-07) — CachyOS profile monitor for the Beelink GTR9 Pro (gfx1151)
+# Reject sourcing before changing the caller's options, traps or umask.
+if (return 0 2>/dev/null); then
+    printf '%s\n' 'ry-dashboard: execute this script as a file' >&2
+    return 2
+fi
+if [[ -z "${BASH_SOURCE[0]:-}" ]]; then
+    printf '%s\n' 'ry-dashboard: execute this script as a file' >&2
+    exit 2
+fi
+if (( BASH_VERSINFO[0] < 5 )); then
+    printf '%s\n' 'ry-dashboard: Bash 5 or newer is required' >&2
+    exit 3
+fi
 set -euo pipefail
+umask 077
 shopt -s extglob   # the SGR-stripping pattern in put and sb_add needs *(...)
 
 # ── HEADER: VERSION + EXIT CODES ──
-readonly VERSION="1.7.0"
-readonly PROG="${0##*/}"
+readonly VERSION="1.8.0"
 readonly EXIT_OK=0 EXIT_FAIL=1 EXIT_USAGE=2 EXIT_PREFLIGHT=3
 
 # ── PROFILE EXPECTATIONS (LOCKSTEP WITH THE ry-install PAIR) ──
-# Every value below is carried by the pair — edit all three or readouts lie
-readonly PROFILE_VERSION="7.302.0"
+# Runtime expectations from the upstream defaults. The BIOS limits are reference values.
+readonly PROFILE_VERSION="7.309.0"
 readonly EXPECT_SCALING_DRIVER="amd-pstate-epp"   # ry-verify EXPECTED_SCALING_DRIVER
 readonly EXPECT_GOVERNOR="powersave"              # CPUPOWER_GOVERNOR
 readonly EXPECT_EPP="performance"                 # EPP_PREFERENCE
@@ -32,15 +45,19 @@ START_PANEL=0           # 0 = overview grid, 1-6 = expanded
 LOG_ENABLED=0
 LOG_PATH=""
 LOG_JSON=0
+LOG_FD=""
+LOG_SIZE=0
 USE_COLOR=1
 DETAIL_LEVEL=0          # 0 = compact, 1 = detailed within an expanded panel
 
 # ── RUNTIME STATE ──
 FOCUSED_PANEL=0
+PANEL_SCROLL=0
+PANEL_SCROLL_MAX=0
+RESIZE_PENDING=0
 COLS=0
 ROWS=0
 NEED_REDRAW=1
-RENDER_ROW=0
 LAST_COLLECT_MS=0
 RUNNING=1
 TERM_STTY=""
@@ -53,10 +70,14 @@ PUT_EDGE=0              # last column put may paint; 0 = unclipped
 CLIPPED=""              # clip_visible result
 SB_OUT=""               # status bar under assembly
 SB_USED=0               # its visible width so far
-readonly PROFILE_EVERY=5   # unit tally costs 16-17 systemctl calls, poll it sparsely
+readonly PROFILE_EVERY=5   # refresh the unit snapshot and static boot timing every fifth sample
 
 # ── CPU STATE ──
-declare -a CPU_IDS=()           # online CPU ids, resolved once at discovery
+CLOCK_LAST_SECONDS=$SECONDS
+NUMBER=""
+HARDWARE_TICK=0
+CPU_ONLINE_SPEC=""
+declare -a CPU_IDS=()           # refreshed on CPU hotplug
 declare -a PREV_CPU_IDLE=()
 declare -a PREV_CPU_TOTAL=()
 declare -a CPU_LOAD=()
@@ -64,34 +85,36 @@ declare -a CPU_FREQS=()
 declare -a CPU_TEMPS=()
 declare -a CPU_TEMP_NODES=()    # k10temp tempN_input paths, resolved once at discovery
 declare -a CPU_TEMP_LABELS=()   # their tempN_label: Tctl always, Tdie and Tccd* where the part has them
-CPU_FREQ_AVG=0
-CPU_TEMP=0
+CPU_FREQ_AVG=""
+CPU_TEMP=""
 CPU_GOVERNOR=""
 CPU_DRIVER=""
 CPU_EPP=""
 CPU_BOOST=""
-CPU_CORES=0
+CPU_CORES=""
 
 # ── GPU STATE ──
 GPU_DRM=""
-GPU_SCLK=0
-GPU_MCLK=0
-GPU_TEMP=0
-GPU_BUSY=0
-GPU_VRAM_USED=0
-GPU_VRAM_TOTAL=0
-GPU_POWER=0
+GPU_IS_STRIX=0
+GPU_SCLK=""
+GPU_MCLK=""
+GPU_TEMP=""
+GPU_BUSY=""
+GPU_VRAM_USED=""
+GPU_VRAM_TOTAL=""
+GPU_POWER=""
 GPU_DPM=""
 GPU_TEMP_LABEL="edge"   # amdgpu temp1_label; junction and mem are hidden on APUs
-GPU_POWER_LABEL="PPT"   # amdgpu power1_label; the socket draw on an APU, not GPU-only
+GPU_POWER_LABEL="Power" # Only a reported PPT label is compared to the APU socket reference
 
 # ── NETWORK STATE ──
 NET_IFACE=""
 NET_WIFI=0              # 1 when NET_IFACE is a cfg80211 (Wi-Fi) device
 NET_IP=""
-NET_RX_RATE=0
-NET_TX_RATE=0
+NET_RX_RATE=""
+NET_TX_RATE=""
 NET_WIFI_SIGNAL=""
+NET_WIFI_SIGNAL_LABEL="Signal"
 NET_WIFI_BAND=""
 NET_WIFI_CHANNEL=""
 NET_POWERSAVE=""
@@ -100,30 +123,37 @@ PREV_NET_TX=0
 PREV_NET_TIME=0
 
 # ── STORAGE STATE ──
-STOR_ROOT_USED=0
-STOR_ROOT_TOTAL=0
-STOR_ROOT_PCT=0
+STOR_ROOT_USED=""
+STOR_ROOT_TOTAL=""
+STOR_ROOT_PCT=""
 STOR_FSTYPE=""
 STOR_DISK=""
 STOR_SCHED=""
-STOR_OPTS_OK=0
+STOR_OPTS_OK=""
+STOR_OPTS_TOTAL=""
+STOR_FSTAB_MISSING=""
+STOR_FSTAB_ISSUES=""
 STOR_OPTS_MISSING=""
-STOR_IO_READ=0
-STOR_IO_WRITE=0
+STOR_IO_READ=""
+STOR_IO_WRITE=""
 PREV_IO_READ=0
 PREV_IO_WRITE=0
 PREV_IO_TIME=0
 
 # ── SYSTEMD STATE ──
 SYS_PRESENT=0
-SYS_FAILED_COUNT=0
+SYS_FAILED_COUNT=""
 SYS_FAILED_UNITS=""
 SYS_BOOT_TIME=""
-SYS_TIMER_COUNT=0
+SYS_TIMER_COUNT=""
 SYS_JOURNAL_ERRORS=""
 SYS_SVC_OK=0
+SYS_SVC_TOTAL=0
+SYS_SVC_UNKNOWN=0
 SYS_SVC_BAD=""
 SYS_MASK_OK=0
+SYS_MASK_TOTAL=0
+SYS_MASK_UNKNOWN=0
 SYS_MASK_BAD=""
 
 # ── THERMAL STATE ──
@@ -161,13 +191,16 @@ init_colors() {
 # ── DIAGNOSTICS: STDERR ONLY ──
 # Under the TUI stderr is the alternate screen, which the next frame or the restore wipes: queue
 err() {
+    terminal_literal "$*"
     if (( TUI_ACTIVE == 1 )); then
-        [[ $'\n'"$ERR_QUEUE" == *$'\n'"$*"$'\n'* ]] || ERR_QUEUE+="$*"$'\n'
-        FOOTER_NOTE="$*"
+        if [[ $'\n'"$ERR_QUEUE" != *$'\n'"$TERM_LITERAL"$'\n'* ]]; then
+            ERR_QUEUE+="$TERM_LITERAL"$'\n'
+        fi
+        FOOTER_NOTE="$TERM_LITERAL"
         NEED_REDRAW=1
         return 0
     fi
-    printf '%s\n' "$*" >&2
+    printf '%s\n' "$TERM_LITERAL" >&2
 }
 
 die() {
@@ -179,7 +212,8 @@ die() {
 
 # ── HELP TEXT ──
 usage() {
-    cat <<EOF
+    trap '' PIPE
+    cat <<EOF || exit "$EXIT_FAIL"
 Usage: $PROG [OPTIONS]
 
 Read-only monitor for the CachyOS profile ry-install deploys on the GTR9 Pro.
@@ -199,6 +233,7 @@ Keybinds:
   1-6        Expand panel (CPU/GPU/Net/Disk/Sys/Therm)
   Esc/0      Return to the overview grid
   d          Toggle detail level in an expanded panel
+  j/k        Scroll an expanded panel down/up one row
   l          Toggle logging on/off
   r          Force an immediate refresh
   +/-        Adjust the refresh interval
@@ -219,7 +254,7 @@ Environment (details in README.md):
       Log directory root when absolute; default ~/.local/share
 
 Files:
-  Log  \$XDG_DATA_HOME/ry-dashboard/YYYY-MM-DD-PID.csv (--json writes .jsonl)
+  Log  \$XDG_DATA_HOME/ry-dashboard/YYYY-MM-DD-PID-RANDOM.csv (or .jsonl)
 EOF
     exit "$EXIT_OK"
 }
@@ -248,7 +283,7 @@ parse_args() {
                 fi ;;
             --json)     LOG_JSON=1; shift ;;
             --no-color) USE_COLOR=0; shift ;;
-            -v|--version) printf 'v%s\n' "$VERSION"; exit "$EXIT_OK" ;;
+            -v|--version) trap '' PIPE; printf 'v%s\n' "$VERSION" || exit "$EXIT_FAIL"; exit "$EXIT_OK" ;;
             -h|--help)  usage ;;
             --)
                 shift   # end of options, as in the pair: only what follows is refused
@@ -267,7 +302,7 @@ hardware_gate() {
     [[ "${RY_INSTALL_SKIP_HARDWARE_CHECK:-}" == "1" ]] && return 0
     [[ -n "$EXPECT_CPU_MATCH" ]] || return 0
     local model=""
-    [[ -r /proc/cpuinfo ]] && model=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
+    [[ -r /proc/cpuinfo ]] && model=$(LC_ALL=C awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null) || model=""
     local lower_model="${model,,}" lower_match="${EXPECT_CPU_MATCH,,}"
     if [[ -z "$model" ]]; then
         err "$PROG: CPU model unreadable; expected a match for '$EXPECT_CPU_MATCH'"
@@ -282,16 +317,16 @@ hardware_gate() {
 
 # ── PREFLIGHT GATES ──
 preflight() {
-    (( BASH_VERSINFO[0] >= 5 )) || die "$EXIT_PREFLIGHT" "bash 5 or newer required, found ${BASH_VERSION}"
     command -v tput >/dev/null 2>&1 || die "$EXIT_PREFLIGHT" "tput not found (install ncurses)"
     local tool
-    for tool in stty df date findmnt awk sed; do
+    for tool in stty df date findmnt readlink awk timeout; do
         command -v "$tool" >/dev/null 2>&1 || die "$EXIT_PREFLIGHT" "$tool not found"
     done
     [[ -t 0 ]] || die "$EXIT_PREFLIGHT" "stdin is not a terminal"
     [[ -t 1 ]] || die "$EXIT_PREFLIGHT" "stdout is not a terminal"
     # Probe the capability without emitting it — a TERM without it cannot host the TUI
     tput smcup >/dev/null 2>&1 || die "$EXIT_PREFLIGHT" "TERM=${TERM:-unset} has no alternate screen"
+    tput rmcup >/dev/null 2>&1 || die "$EXIT_PREFLIGHT" "terminal cannot restore the main screen"
     update_term_size
     (( COLS >= 60 && ROWS >= 20 )) \
         || die "$EXIT_PREFLIGHT" "terminal too small (need 60x20, have ${COLS}x${ROWS})"
@@ -301,119 +336,191 @@ preflight() {
 
 # ── TERMINAL SETUP + TEARDOWN ──
 term_setup() {
-    TERM_STTY=$(stty -g 2>/dev/null) || TERM_STTY=""
-    tput smcup || die "$EXIT_FAIL" "cannot switch to the alternate screen"
+    TERM_STTY=$(stty -g 2>/dev/null) || die "$EXIT_FAIL" "cannot save terminal settings"
     TUI_ACTIVE=1
-    tput civis || true          # hide cursor
-    # susp undef: Ctrl-Z arrives as a key, so the terminal is restored before the stop
-    stty -echo -icanon susp undef || die "$EXIT_FAIL" "cannot put the terminal in raw mode"
-    printf '\e[?7l'             # disable line wrap
+    tput smcup || die "$EXIT_FAIL" "cannot switch to the alternate screen"
+    tput civis 2>/dev/null || true
+    stty -echo -icanon min 1 time 0 susp undef || die "$EXIT_FAIL" "cannot set terminal input mode"
+    printf '\e[?7l'
 }
 
 term_restore() {
-    printf '\e[?7h' 2>/dev/null || true   # re-enable line wrap; a hung-up tty makes this EIO
-    if [[ -n "$TERM_STTY" ]]; then
-        stty "$TERM_STTY" 2>/dev/null || true
-    else
-        stty echo icanon susp '^Z' 2>/dev/null || true   # setup cleared susp
-    fi
+    (( TUI_ACTIVE )) || return 0
+    stty "$TERM_STTY" 2>/dev/null || true
+    { printf '\e[0m\e[?7h'; } 2>/dev/null || true
     tput cnorm 2>/dev/null || true
     tput rmcup 2>/dev/null || true
     TUI_ACTIVE=0
     if [[ -n "$ERR_QUEUE" ]]; then
-        printf '%s' "$ERR_QUEUE" >&2 2>/dev/null || true   # back on the main screen, where it stays
+        printf '%s' "$ERR_QUEUE" >&2 2>/dev/null || true
         ERR_QUEUE=""
     fi
 }
 
 update_term_size() {
-    COLS=$(tput cols)
-    ROWS=$(tput lines)
+    local size h w
+    size=$(stty size <&1 2>/dev/null) || size=""
+    read -r h w <<< "$size"
+    if [[ "$h" =~ ^[1-9][0-9]{0,4}$ && "$w" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        ROWS=$h
+        COLS=$w
+    else
+        COLS=$(tput cols 2>/dev/null) || COLS=0
+        ROWS=$(tput lines 2>/dev/null) || ROWS=0
+        [[ "$COLS" =~ ^[1-9][0-9]{0,4}$ ]] || COLS=0
+        [[ "$ROWS" =~ ^[1-9][0-9]{0,4}$ ]] || ROWS=0
+    fi
     NEED_REDRAW=1
-    return 0
 }
 
 # ── LOGGING ──
+readonly -a LOG_KEYS=(cpu_freq_avg cpu_temp cpu_load gpu_sclk gpu_temp gpu_busy gpu_power
+    net_rx_rate net_tx_rate stor_root_pct sys_failed therm_package therm_fan therm_tdp)
+
+log_close() {
+    if [[ -n "$LOG_FD" ]]; then exec {LOG_FD}>&-; LOG_FD=""; fi
+    LOG_ENABLED=0
+}
+
+log_error() {
+    log_close
+    err "$PROG: $*"
+}
+
 log_init() {
-    (( LOG_ENABLED == 1 )) || return 0
+    (( LOG_ENABLED )) || return 0
+    local dir ext=csv tool meta header fd_path first last key pattern day
+    local IFS=,
+    header="timestamp,${LOG_KEYS[*]}"
+    for tool in stat flock tail mktemp mkdir; do
+        command -v "$tool" >/dev/null || { log_error "logging requires $tool"; return 0; }
+    done
     if [[ -z "$LOG_PATH" ]]; then
         local base="${XDG_DATA_HOME:-}"
-        [[ "$base" == /* ]] || base="$HOME/.local/share"   # the XDG spec ignores a relative value
-        local dir="$base/ry-dashboard"
-        # The tool's own message would bypass err and land on the alternate screen; fold in its reason
-        local why
-        why=$(mkdir -p -- "$dir" 2>&1) || { err "$PROG: cannot create $dir${why:+ (${why##*: })}"; LOG_ENABLED=0; return 0; }
-        why=$(chmod 0700 -- "$dir" 2>&1) || { err "$PROG: cannot secure $dir${why:+ (${why##*: })}"; LOG_ENABLED=0; return 0; }
-        local ext="csv"
-        (( LOG_JSON == 1 )) && ext="jsonl"
-        LOG_PATH="$dir/$(date +%Y-%m-%d)-$$.$ext"
+        if [[ "$base" != /* ]]; then
+            [[ "${HOME:-}" == /* ]] || { log_error "logging needs an absolute HOME or XDG_DATA_HOME"; return 0; }
+            base="$HOME/.local/share"
+        fi
+        dir="$base/ry-dashboard"
+        mkdir -p -- "$dir" 2>/dev/null || { log_error "cannot create $dir"; return 0; }
+        if [[ -L "$dir" || ! -d "$dir" || ! -O "$dir" || $(stat -c %a -- "$dir" 2>/dev/null) != 700 ]]; then
+            log_error "default log directory must be owned by you and mode 0700: $dir"; return 0
+        fi
+        (( LOG_JSON )) && ext=jsonl
+        day=$(date +%F) || { log_error "cannot date the log file"; return 0; }
+        LOG_PATH=$(mktemp --suffix=".$ext" -- "$dir/$day-$$-XXXXXXXX" 2>/dev/null) || { log_error "cannot create log in $dir"; return 0; }
     fi
-    # Log rows can carry host telemetry; keep the file owner-only
-    ( umask 0177 && : >> "$LOG_PATH" ) 2>/dev/null || { err "$PROG: cannot write $LOG_PATH"; LOG_ENABLED=0; return 0; }
-    if (( LOG_JSON == 0 )) && [[ ! -s "$LOG_PATH" ]]; then
-        printf '%s\n' \
-            "timestamp,cpu_freq_avg,cpu_temp,cpu_load,gpu_sclk,gpu_temp,gpu_busy,gpu_power,net_rx_rate,net_tx_rate,stor_root_pct,sys_failed,therm_package,therm_fan,therm_tdp" \
-            >> "$LOG_PATH"
+    if [[ ! -e "$LOG_PATH" && ! -L "$LOG_PATH" ]]; then
+        ( set -C; : > "$LOG_PATH" ) 2>/dev/null || { log_error "cannot create $LOG_PATH"; return 0; }
+    fi
+    if [[ -L "$LOG_PATH" || ! -f "$LOG_PATH" || ! -O "$LOG_PATH" ]]; then
+        log_error "expected an owned regular log file: $LOG_PATH"; return 0
+    fi
+    # Keep this descriptor for the recording. Path replacement cannot redirect a row.
+    if ! { exec {LOG_FD}>> "$LOG_PATH"; } 2>/dev/null; then
+        log_error "cannot open $LOG_PATH"; return 0
+    fi
+    fd_path="/proc/$$/fd/$LOG_FD"
+    meta=$(stat -Lc '%a %h' -- "$fd_path" 2>/dev/null) || meta=""
+    if [[ ! "$fd_path" -ef "$LOG_PATH" || -L "$LOG_PATH" || ! -f "$fd_path" || ! -O "$fd_path" || "$meta" != '600 1' ]]; then
+        log_error "log must be a private, single-link regular file (0600): $LOG_PATH"; return 0
+    fi
+    if ! flock -n "$LOG_FD"; then log_error "log is locked or unavailable: $LOG_PATH"; return 0; fi
+    LOG_SIZE=$(stat -Lc %s -- "$fd_path" 2>/dev/null) || { log_error "cannot measure $LOG_PATH"; return 0; }
+    if (( LOG_SIZE )); then
+        if ! IFS= read -r -n 2048 first < "$fd_path"; then
+            log_error "cannot read a complete log header: $LOG_PATH"; return 0
+        fi
+        if (( LOG_JSON )); then
+            pattern='^\{"timestamp":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}"'
+            for key in "${LOG_KEYS[@]}"; do pattern+=',"'$key'":(null|0|-?[1-9][0-9]*)'; done
+            pattern+='\}$'
+            [[ "$first" =~ $pattern ]] || { log_error "different JSONL schema: $LOG_PATH"; return 0; }
+        elif [[ "$first" != "$header" ]]; then
+            log_error "different CSV header: $LOG_PATH"; return 0
+        fi
+        last=$(tail -c 1 -- "$fd_path" && printf '.') || last=""
+        [[ "$last" == $'\n.' ]] || { log_error "log ends in an incomplete row: $LOG_PATH"; return 0; }
+    elif (( ! LOG_JSON )); then
+        if { printf '%s\n' "$header" >&"$LOG_FD"; } 2>/dev/null; then
+            LOG_SIZE=$((${#header} + 1))
+        else
+            log_error "cannot write CSV header: $LOG_PATH"
+        fi
     fi
     return 0
 }
 
 log_row() {
-    (( LOG_ENABLED == 1 )) || return 0
-    local ts row
-    ts=$(date -Iseconds)
-    if (( LOG_JSON == 1 )); then
-        printf -v row '{"timestamp":"%s","cpu_freq_avg":%s,"cpu_temp":%s,"cpu_load":%s,"gpu_sclk":%s,"gpu_temp":%s,"gpu_busy":%s,"gpu_power":%s,"net_rx_rate":%s,"net_tx_rate":%s,"stor_root_pct":%s,"sys_failed":%s,"therm_package":%s,"therm_fan":%s,"therm_tdp":%s}' \
-            "$ts" "$CPU_FREQ_AVG" "$CPU_TEMP" "$(cpu_load_avg)" \
-            "$GPU_SCLK" "$GPU_TEMP" "$GPU_BUSY" "$GPU_POWER" \
-            "$NET_RX_RATE" "$NET_TX_RATE" "$STOR_ROOT_PCT" \
-            "$SYS_FAILED_COUNT" "$CPU_TEMP" "${THERM_FAN:-0}" "${THERM_TDP:-0}"
-    else
-        printf -v row '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
-            "$ts" "$CPU_FREQ_AVG" "$CPU_TEMP" "$(cpu_load_avg)" \
-            "$GPU_SCLK" "$GPU_TEMP" "$GPU_BUSY" "$GPU_POWER" \
-            "$NET_RX_RATE" "$NET_TX_RATE" "$STOR_ROOT_PCT" \
-            "$SYS_FAILED_COUNT" "$CPU_TEMP" "${THERM_FAN:-0}" "${THERM_TDP:-0}"
+    (( LOG_ENABLED )) || return 0
+    if [[ -L "$LOG_PATH" || ! "$LOG_PATH" -ef "/proc/$$/fd/$LOG_FD" ]]; then
+        log_error "log moved or removed: $LOG_PATH"; return 0
     fi
-    # A removed directory or a full disk stops the logging; under set -e it would end the TUI
-    { printf '%s\n' "$row" >> "$LOG_PATH"; } 2>/dev/null \
-        || { LOG_ENABLED=0; err "$PROG: cannot write $LOG_PATH — logging stopped"; }
+    local ts row i meta
+    meta=$(stat -Lc '%a %h %s' -- "/proc/$$/fd/$LOG_FD" 2>/dev/null) || meta=""
+    if [[ "$meta" != "600 1 $LOG_SIZE" ]]; then
+        log_error "log permissions, link count or size changed: $LOG_PATH"; return 0
+    fi
+    ts=$(date -Iseconds) || { log_error "cannot timestamp log row"; return 0; }
+    local -a fields=("$CPU_FREQ_AVG" "$CPU_TEMP" "$(cpu_load_avg)" "$GPU_SCLK" "$GPU_TEMP"
+        "$GPU_BUSY" "$GPU_POWER" "$NET_RX_RATE" "$NET_TX_RATE" "$STOR_ROOT_PCT" "$SYS_FAILED_COUNT"
+        "$CPU_TEMP" "$THERM_FAN" "$THERM_TDP")
+    if (( LOG_JSON )); then
+        row="{\"timestamp\":\"$ts\""
+        for i in "${!LOG_KEYS[@]}"; do row+=",\"${LOG_KEYS[i]}\":${fields[i]:-null}"; done
+        row+='}'
+    else
+        local IFS=,
+        row="$ts,${fields[*]}"
+    fi
+    if { printf '%s\n' "$row" >&"$LOG_FD"; } 2>/dev/null; then
+        LOG_SIZE=$(( LOG_SIZE + ${#row} + 1 ))
+    else
+        log_error "cannot write $LOG_PATH (recording stopped)"
+    fi
     return 0
 }
 
 # ── SYSFS READS ──
-# Read a sysfs file with the builtin, never cat — this runs per core per tick
 read_sysfs() {
-    local file="$1" fallback="${2-0}" val
-    # The brace group carries the redirect; a bare assignment lets the read error reach the frame
-    if [[ -r "$file" ]] && { val=$(< "$file"); } 2>/dev/null && [[ -n "$val" ]]; then
+    local val
+    if { IFS= read -r val < "$1"; } 2>/dev/null && [[ -n "$val" ]]; then
         printf '%s\n' "$val"
     else
-        printf '%s\n' "$fallback"
+        printf '%s\n' "${2-}"
+    fi
+}
+
+# Export a decimal sensor value through NUMBER. Keep missing data distinct from a measured zero.
+# Builtin reads keep the per-CPU frequency loop in this process.
+read_number() {
+    local raw divisor=${2:-1}
+    NUMBER=""
+    if { IFS= read -r raw < "$1"; } 2>/dev/null && [[ "$raw" =~ ^(-?)([0-9]{1,18})$ ]]; then
+        [[ "${BASH_REMATCH[1]}" != - || "${3:-}" == signed ]] || return 0
+        NUMBER=$(( ${BASH_REMATCH[1]}10#${BASH_REMATCH[2]} / divisor ))
     fi
     return 0
 }
 
 # ── CLOCK ──
-# Milliseconds on the boot clock: /proc/uptime never steps back, date +%s%N follows the wall clock
 clock_ms() {
-    local up=""
-    { read -r up _ < /proc/uptime; } 2>/dev/null || true
-    if [[ "$up" =~ ^([0-9]+)\.([0-9]{2})$ ]]; then
-        CLOCK_MS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} * 10 ))
+    local up ms
+    if { read -r up _ < /proc/uptime; } 2>/dev/null && [[ "$up" =~ ^([0-9]+)\.([0-9]{2})$ ]]; then
+        ms=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} * 10 ))
+        if (( ms > CLOCK_MS )); then CLOCK_MS=$ms; fi
     else
-        CLOCK_MS=$(( $(date +%s%N) / 1000000 ))
+        CLOCK_MS=$(( CLOCK_MS + (SECONDS - CLOCK_LAST_SECONDS) * 1000 ))
     fi
-    return 0
+    CLOCK_LAST_SECONDS=$SECONDS
 }
 
 # ── HWMON + DRM DISCOVERY ──
-# Discovery is by name, never hwmon index — indexes reshuffle across boots
 find_hwmon() {
-    local target="$1" path
+    local target="$1" path name
     for path in /sys/class/hwmon/hwmon*; do
-        [[ -r "$path/name" ]] || continue
-        if [[ "$(read_sysfs "$path/name" "")" == "$target" ]]; then
+        { IFS= read -r name < "$path/name"; } 2>/dev/null || continue
+        if [[ "$name" == "$target" ]]; then
             printf '%s\n' "$path"
             return 0
         fi
@@ -421,12 +528,24 @@ find_hwmon() {
     return 1
 }
 
-# Online CPU ids from the sysfs range list (0-31, 0-15,17); nproc obeys OMP_NUM_THREADS and affinity
+# Refresh after CPU hotplug. Invalidate previous counters when topology changes.
 cpu_ids_online() {
-    local spec part lo hi
+    local spec="" part lo hi
     local -a parts
+    { IFS= read -r spec < /sys/devices/system/cpu/online; } 2>/dev/null || spec=""
+    if [[ -z "$spec" && -r /proc/stat ]]; then
+        local name
+        while read -r name _; do
+            [[ "$name" == cpu ]] && continue
+            [[ "$name" =~ ^cpu([0-9]+)$ ]] || break
+            spec+="${spec:+,}${BASH_REMATCH[1]}"
+        done < /proc/stat
+    fi
+    [[ "$spec" != "$CPU_ONLINE_SPEC" ]] || return 0
+    CPU_ONLINE_SPEC=$spec
     CPU_IDS=()
-    spec=$(read_sysfs /sys/devices/system/cpu/online "")
+    PREV_CPU_TOTAL=()
+    PREV_CPU_IDLE=()
     IFS=, read -ra parts <<< "$spec"
     for part in "${parts[@]}"; do
         if [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
@@ -438,395 +557,506 @@ cpu_ids_online() {
         fi
     done
     CPU_CORES=${#CPU_IDS[@]}
-    return 0
+    if (( CPU_CORES == 0 )); then CPU_CORES=""; fi
 }
 
 discover_hardware() {
     HWMON_K10TEMP=$(find_hwmon k10temp) || HWMON_K10TEMP=""
-    local card hw
-    for card in /sys/class/drm/card[0-9]; do
-        [[ -r "$card/device/vendor" ]] || continue
-        if [[ "$(read_sysfs "$card/device/vendor" "")" == "0x1002" ]]; then   # AMD vendor ID
+    GPU_DRM=""
+    GPU_IS_STRIX=0
+    local card hw node n label
+    for card in /sys/class/drm/card[0-9]*; do
+        [[ "${card##*/}" =~ ^card[0-9]+$ && -d "$card/device" ]] || continue
+        [[ "$(read_sysfs "$card/device/vendor")" == 0x1002 ]] || continue
+        if [[ "$(read_sysfs "$card/device/device")" == 0x1586 ]]; then
             GPU_DRM="$card/device"
+            GPU_IS_STRIX=1
             break
         fi
+        [[ -n "$GPU_DRM" ]] || GPU_DRM="$card/device"
     done
-    # amdgpu registers its hwmon on the card's PCI device; by name alone a second AMD GPU could answer
+
+    # Keep clocks, temperature and power on the same device even with two AMD GPUs.
     HWMON_AMDGPU=""
-    for hw in "${GPU_DRM:-/nonexistent}"/hwmon/hwmon*; do
-        [[ "$(read_sysfs "$hw/name" "")" == "amdgpu" ]] && { HWMON_AMDGPU=$hw; break; }
-    done
-    [[ -n "$HWMON_AMDGPU" ]] || HWMON_AMDGPU=$(find_hwmon amdgpu) || HWMON_AMDGPU=""
+    GPU_TEMP_LABEL=edge
+    GPU_POWER_LABEL=Power
+    if [[ -n "$GPU_DRM" ]]; then
+        for hw in "$GPU_DRM"/hwmon/hwmon*; do
+            [[ "$(read_sysfs "$hw/name")" == amdgpu ]] || continue
+            HWMON_AMDGPU=$hw
+            GPU_TEMP_LABEL=$(read_sysfs "$hw/temp1_label" edge)
+            GPU_POWER_LABEL=$(read_sysfs "$hw/power1_label" Power)
+            break
+        done
+    fi
+
     cpu_ids_online
-    # Channels resolve by label: Strix Halo k10temp has Tctl alone; others add Tccd*, a few Tdie
     CPU_TEMP_NODES=()
     CPU_TEMP_LABELS=()
-    local n node
     if [[ -n "$HWMON_K10TEMP" ]]; then
-        for ((n = 1; n <= 18; n++)); do   # k10temp registers temp1-18: Tctl, Tdie, Tccd1-16
+        for ((n = 1; n <= 18; n++)); do
             node="$HWMON_K10TEMP/temp${n}_input"
             [[ -r "$node" ]] || continue
             CPU_TEMP_NODES+=("$node")
-            CPU_TEMP_LABELS+=("$(read_sysfs "${node%_input}_label" "temp$n")")
+            label="temp$n"
+            (( n != 1 )) || label=Tctl   # k10temp ABI fixes temp1_input to the control temperature
+            CPU_TEMP_LABELS+=("$(read_sysfs "${node%_input}_label" "$label")")
         done
     fi
-    if [[ -n "$HWMON_AMDGPU" ]]; then
-        GPU_TEMP_LABEL=$(read_sysfs "$HWMON_AMDGPU/temp1_label" edge)
-        GPU_POWER_LABEL=$(read_sysfs "$HWMON_AMDGPU/power1_label" PPT)
-    fi
-    return 0
 }
 
 # ── COLLECTORS ──
-collect_cpu() {
-    local i id freq t
-    CPU_FREQS=()
-    local freq_sum=0 freq_count=0
+cpu_policy() {
+    local attr=$1 id val first="" count=0 mixed=0
     for id in "${CPU_IDS[@]}"; do
-        freq=$(read_sysfs "/sys/devices/system/cpu/cpu${id}/cpufreq/scaling_cur_freq" 0)
-        freq=$((freq / 1000))   # kHz -> MHz
-        CPU_FREQS[id]=$freq     # keyed by CPU id, as CPU_LOAD is
-        freq_sum=$((freq_sum + freq))
+        { IFS= read -r val < "/sys/devices/system/cpu/cpu$id/cpufreq/$attr"; } 2>/dev/null || continue
+        [[ -n "$val" ]] || continue
+        count=$((count + 1))
+        if [[ -z "$first" ]]; then first=$val
+        elif [[ "$first" != "$val" ]]; then mixed=1; fi
+    done
+    if (( mixed )); then first=mixed; fi
+    if (( count == 0 )); then printf '?\n'
+    elif (( count < CPU_CORES )); then printf '%s (partial)\n' "$first"
+    else printf '%s\n' "$first"; fi
+}
+
+collect_cpu() {
+    local i id freq_sum=0 freq_count=0
+    if (( HARDWARE_TICK >= PROFILE_EVERY )); then
+        discover_hardware
+        HARDWARE_TICK=0
+    else
+        cpu_ids_online
+    fi
+    HARDWARE_TICK=$((HARDWARE_TICK + 1))
+
+    CPU_FREQS=()
+    CPU_FREQ_AVG=""
+    for id in "${CPU_IDS[@]}"; do
+        read_number "/sys/devices/system/cpu/cpu${id}/cpufreq/scaling_cur_freq" 1000
+        [[ -n "$NUMBER" ]] || continue
+        CPU_FREQS[id]=$NUMBER
+        freq_sum=$((freq_sum + NUMBER))
         freq_count=$((freq_count + 1))
     done
-    if (( freq_count > 0 )); then CPU_FREQ_AVG=$((freq_sum / freq_count)); else CPU_FREQ_AVG=0; fi
-
-    CPU_TEMPS=()
-    for t in "${CPU_TEMP_NODES[@]}"; do
-        CPU_TEMPS+=("$(( $(read_sysfs "$t" 0) / 1000 ))")
-    done
-    CPU_TEMP=${CPU_TEMPS[0]:-0}   # temp1 is Tctl on every k10temp part; the label confirms it
-    for ((i = 0; i < ${#CPU_TEMPS[@]}; i++)); do
-        if [[ "${CPU_TEMP_LABELS[$i]}" == "Tctl" ]]; then CPU_TEMP=${CPU_TEMPS[$i]}; break; fi
-    done
-
-    CPU_GOVERNOR=$(read_sysfs /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor unknown)
-    CPU_DRIVER=$(read_sysfs /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver unknown)
-    CPU_EPP=$(read_sysfs /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference unknown)
-    CPU_BOOST=$(read_sysfs /sys/devices/system/cpu/cpufreq/boost '?')
-    case "$CPU_BOOST" in
-        1) CPU_BOOST="on" ;;
-        0) CPU_BOOST="off" ;;
+    if (( freq_count )); then CPU_FREQ_AVG=$((freq_sum / freq_count)); fi
+    CPU_GOVERNOR=$(cpu_policy scaling_governor)
+    CPU_DRIVER=$(cpu_policy scaling_driver)
+    CPU_EPP=$(cpu_policy energy_performance_preference)
+    case "$(read_sysfs /sys/devices/system/cpu/cpufreq/boost)" in
+        1) CPU_BOOST=on ;;
+        0) CPU_BOOST=off ;;
+        *) CPU_BOOST='?' ;;
     esac
 
+    CPU_TEMP=""
+    CPU_TEMPS=()
+    for i in "${!CPU_TEMP_NODES[@]}"; do
+        read_number "${CPU_TEMP_NODES[i]}" 1000 signed
+        CPU_TEMPS+=("$NUMBER")
+        if [[ "${CPU_TEMP_LABELS[i]}" == Tctl ]]; then CPU_TEMP=$NUMBER; fi
+    done
     collect_cpu_load
-    return 0
 }
 
 collect_cpu_load() {
-    local i total idle line cpu_id
-    local -a fields
-    while IFS= read -r line; do
-        [[ "$line" =~ ^cpu([0-9]+)\  ]] || continue
-        cpu_id="${BASH_REMATCH[1]}"
-        read -ra fields <<< "$line"
-        idle=$((fields[4] + fields[5]))   # idle + iowait
-        total=0
-        # Fields 1-8 only: guest and guest_nice are already inside user and nice
-        for ((i = 1; i < ${#fields[@]} && i <= 8; i++)); do
-            total=$((total + fields[i]))
-        done
-        if [[ -n "${PREV_CPU_TOTAL[$cpu_id]:-}" ]]; then
-            local d_total=$((total - PREV_CPU_TOTAL[cpu_id]))
-            local d_idle=$((idle - PREV_CPU_IDLE[cpu_id]))
-            if (( d_total > 0 )); then
-                CPU_LOAD[cpu_id]=$(( (d_total - d_idle) * 100 / d_total ))
-            else
-                CPU_LOAD[cpu_id]=0
-            fi
-        else
-            CPU_LOAD[cpu_id]=0
+    local name user nice system idle iowait irq softirq steal id total d_total d_idle
+    local counters='^([0-9]{1,17} ){7}[0-9]{1,17}$'
+    CPU_LOAD=()
+    if [[ ! -r /proc/stat ]]; then PREV_CPU_TOTAL=(); PREV_CPU_IDLE=(); return 0; fi
+    while read -r name user nice system idle iowait irq softirq steal _; do
+        [[ "$name" == cpu ]] && continue
+        [[ "$name" =~ ^cpu([0-9]+)$ ]] || break
+        id=$((10#${BASH_REMATCH[1]}))
+        if [[ ! "$user $nice $system $idle $iowait $irq $softirq $steal" =~ $counters ]]; then
+            unset 'PREV_CPU_TOTAL[id]' 'PREV_CPU_IDLE[id]'
+            continue
         fi
-        PREV_CPU_TOTAL[cpu_id]=$total
-        PREV_CPU_IDLE[cpu_id]=$idle
+        # Guest time is already counted in user and nice.
+        total=$((10#$user + 10#$nice + 10#$system + 10#$idle + 10#$iowait + 10#$irq + 10#$softirq + 10#$steal))
+        idle=$((10#$idle + 10#$iowait))
+        if [[ -v "PREV_CPU_TOTAL[$id]" ]]; then
+            d_total=$((total - PREV_CPU_TOTAL[id]))
+            d_idle=$((idle - PREV_CPU_IDLE[id]))
+            if (( d_total > 0 && d_idle >= 0 && d_idle <= d_total )); then
+                CPU_LOAD[id]=$(( (d_total - d_idle) * 100 / d_total ))
+            fi
+        fi
+        PREV_CPU_TOTAL[id]=$total
+        PREV_CPU_IDLE[id]=$idle
     done < /proc/stat
     return 0
 }
 
-# Parse the active (starred) row out of a pp_dpm_* table
-# amdgpu fails the read with EBUSY during a GPU reset; the group keeps bash's read error off the frame
+# A reset, a missing active row, or a table in a different format gives an unknown clock.
 dpm_active() {
-    local file="$1" line val
-    [[ -r "$file" ]] || { printf '0\n'; return 0; }
+    local line pattern=':[[:space:]]*([0-9]{1,9})[[:space:]]*[mM][hH][zZ][[:space:]]+\*[[:space:]]*$'
     {
         while IFS= read -r line; do
-            [[ "$line" == *"*" ]] || continue
-            val="${line##*: }"
-            val="${val%%[Mm]hz*}"
-            val="${val%%[Mm]Hz*}"
-            printf '%s\n' "${val// /}"
-            return 0
-        done < "$file"
-    } 2>/dev/null
-    printf '0\n'
+            if [[ "$line" =~ $pattern ]]; then
+                printf '%d\n' "$((10#${BASH_REMATCH[1]}))"
+                return 0
+            fi
+        done < "$1"
+    } 2>/dev/null || true
     return 0
 }
 
 collect_gpu() {
+    GPU_DPM='?'
+    GPU_SCLK=""; GPU_MCLK=""; GPU_BUSY=""; GPU_TEMP=""; GPU_POWER=""
+    GPU_VRAM_USED=""; GPU_VRAM_TOTAL=""
     [[ -n "$GPU_DRM" ]] || return 0
     GPU_SCLK=$(dpm_active "$GPU_DRM/pp_dpm_sclk")
     GPU_MCLK=$(dpm_active "$GPU_DRM/pp_dpm_mclk")
-    GPU_BUSY=$(read_sysfs "$GPU_DRM/gpu_busy_percent" 0)
-    GPU_VRAM_USED=$(( $(read_sysfs "$GPU_DRM/mem_info_vram_used" 0) / 1048576 ))
-    GPU_VRAM_TOTAL=$(( $(read_sysfs "$GPU_DRM/mem_info_vram_total" 0) / 1048576 ))
-    GPU_DPM=$(read_sysfs "$GPU_DRM/power_dpm_force_performance_level" unknown)
-    if [[ -n "$HWMON_AMDGPU" ]]; then
-        GPU_TEMP=$(( $(read_sysfs "$HWMON_AMDGPU/temp1_input" 0) / 1000 ))
-        if [[ -r "$HWMON_AMDGPU/power1_average" ]]; then
-            GPU_POWER=$(( $(read_sysfs "$HWMON_AMDGPU/power1_average" 0) / 1000000 ))
-        elif [[ -r "$HWMON_AMDGPU/power1_input" ]]; then
-            GPU_POWER=$(( $(read_sysfs "$HWMON_AMDGPU/power1_input" 0) / 1000000 ))
-        fi
-    fi
-    return 0
+    read_number "$GPU_DRM/gpu_busy_percent"
+    if [[ -n "$NUMBER" ]] && (( NUMBER <= 100 )); then GPU_BUSY=$NUMBER; fi
+    read_number "$GPU_DRM/mem_info_vram_used" 1048576; GPU_VRAM_USED=$NUMBER
+    read_number "$GPU_DRM/mem_info_vram_total" 1048576; GPU_VRAM_TOTAL=$NUMBER
+    GPU_DPM=$(read_sysfs "$GPU_DRM/power_dpm_force_performance_level" '?')
+    [[ -n "$HWMON_AMDGPU" ]] || return 0
+    if [[ -z "$GPU_SCLK" ]]; then read_number "$HWMON_AMDGPU/freq1_input" 1000000; GPU_SCLK=$NUMBER; fi
+    if [[ -z "$GPU_MCLK" ]]; then read_number "$HWMON_AMDGPU/freq2_input" 1000000; GPU_MCLK=$NUMBER; fi
+    read_number "$HWMON_AMDGPU/temp1_input" 1000 signed; GPU_TEMP=$NUMBER
+    read_number "$HWMON_AMDGPU/power1_average" 1000000
+    if [[ -z "$NUMBER" ]]; then read_number "$HWMON_AMDGPU/power1_input" 1000000; fi
+    GPU_POWER=$NUMBER
 }
 
-# Lowest-metric default route, else the first carrier link that is no bridge or tap, else any but lo
+# Lowest-metric usable IPv4 default route, else a carrier link, then any non-loopback link.
 net_pick_iface() {
-    local iface name dest metric mask best=-1
+    local iface name dest flags metric mask best=-1
     NET_IFACE=""
     if [[ -r /proc/net/route ]]; then
-        # 0.0.0.0/0 only: a VPN's 0.0.0.0/1 shares the destination; an unreachable default prints *
-        while read -r name dest _ _ _ _ metric mask _; do
-            [[ "$dest" == "00000000" && "$mask" == "00000000" && "$metric" =~ ^[0-9]+$ ]] || continue
-            [[ -e "/sys/class/net/$name" ]] || continue
-            if (( best < 0 || metric < best )); then best=$metric; NET_IFACE="$name"; fi
+        while read -r name dest _ flags _ _ metric mask _; do
+            [[ "$dest" == 00000000 && "$mask" == 00000000 ]] || continue
+            [[ "$flags" =~ ^[[:xdigit:]]+$ && "$metric" =~ ^[0-9]+$ && -e "/sys/class/net/$name" ]] || continue
+            (( (16#$flags & 1) && !(16#$flags & 512) )) || continue   # UP, not REJECT
+            metric=$((10#$metric))
+            if (( best < 0 || metric < best )); then best=$metric; NET_IFACE=$name; fi
         done < /proc/net/route
-        [[ -n "$NET_IFACE" ]] && return 0
+        [[ -z "$NET_IFACE" ]] || return 0
     fi
     for iface in /sys/class/net/*; do
+        [[ -d "$iface" ]] || continue
         name="${iface##*/}"
-        [[ "$name" == "lo" ]] && continue
-        [[ -e "$iface/bridge" || -e "$iface/tun_flags" ]] && continue   # virbr0, vnet0 sort ahead of wlan0
-        if [[ "$(read_sysfs "$iface/carrier" 0)" == "1" ]]; then
-            NET_IFACE="$name"
-            return 0
-        fi
-    done
-    for iface in /sys/class/net/*; do
-        name="${iface##*/}"
-        [[ "$name" == "lo" ]] && continue
-        NET_IFACE="$name"
-        return 0
+        [[ "$name" != lo ]] || continue
+        [[ -n "$NET_IFACE" ]] || NET_IFACE=$name
+        [[ ! -e "$iface/bridge" && ! -e "$iface/tun_flags" ]] || continue
+        if [[ "$(read_sysfs "$iface/carrier")" == 1 ]]; then NET_IFACE=$name; break; fi
     done
     return 0
 }
 
 collect_network() {
-    local prev_iface="$NET_IFACE"
-    # Follow the default route every tick, so a carrier drop or a route change moves the panel
+    local prev_iface=$NET_IFACE now rx tx dt
     net_pick_iface
-    if [[ "$NET_IFACE" != "$prev_iface" ]]; then
-        PREV_NET_TIME=0   # reseed the rate window on a new interface
-        NET_RX_RATE=0
-        NET_TX_RATE=0
-    fi
+    NET_IP=""
+    NET_RX_RATE=""; NET_TX_RATE=""
+    collect_wifi
+    if [[ "$NET_IFACE" != "$prev_iface" || -z "$NET_IFACE" ]]; then PREV_NET_TIME=0; fi
     [[ -n "$NET_IFACE" ]] || return 0
 
-    # The profile ships ipv6.disable=1, so IPv4 is the only address family
-    NET_IP=$(ip -4 -br addr show "$NET_IFACE" 2>/dev/null | awk 'NR==1{split($3,a,"/"); print a[1]}') || NET_IP=""
-
-    local now rx tx dt
+    NET_IP=$(timeout -k 1s 1s ip -4 -br addr show dev "$NET_IFACE" 2>/dev/null | awk 'NR==1{split($3,a,"/"); print a[1]}') || NET_IP=""
+    read_number "/sys/class/net/$NET_IFACE/statistics/rx_bytes"; rx=$NUMBER
+    read_number "/sys/class/net/$NET_IFACE/statistics/tx_bytes"; tx=$NUMBER
+    if [[ -z "$rx" || -z "$tx" ]]; then PREV_NET_TIME=0; return 0; fi
     clock_ms
     now=$CLOCK_MS
-    rx=$(read_sysfs "/sys/class/net/$NET_IFACE/statistics/rx_bytes" 0)
-    tx=$(read_sysfs "/sys/class/net/$NET_IFACE/statistics/tx_bytes" 0)
-    if (( PREV_NET_TIME > 0 )); then
-        dt=$((now - PREV_NET_TIME))
-        if (( dt > 0 )); then
-            NET_RX_RATE=$(( (rx - PREV_NET_RX) * 1000 / dt / 1024 ))
-            NET_TX_RATE=$(( (tx - PREV_NET_TX) * 1000 / dt / 1024 ))
-            (( NET_RX_RATE < 0 )) && NET_RX_RATE=0
-            (( NET_TX_RATE < 0 )) && NET_TX_RATE=0
-        fi
+    dt=$((now - PREV_NET_TIME))
+    if (( PREV_NET_TIME > 0 && dt > 0 && rx >= PREV_NET_RX && tx >= PREV_NET_TX )); then
+        NET_RX_RATE=$(( (rx - PREV_NET_RX) * 1000 / dt / 1024 ))
+        NET_TX_RATE=$(( (tx - PREV_NET_TX) * 1000 / dt / 1024 ))
     fi
     PREV_NET_RX=$rx
     PREV_NET_TX=$tx
     PREV_NET_TIME=$now
-
-    collect_wifi
-    return 0
 }
 
 collect_wifi() {
     NET_WIFI=0
-    NET_WIFI_SIGNAL=""
-    NET_WIFI_BAND=""
-    NET_WIFI_CHANNEL=""
-    NET_POWERSAVE=""
-    # Every cfg80211 netdev carries a wireless/ group in sysfs; anything else reads as wired
-    [[ -n "$NET_IFACE" && -d "/sys/class/net/$NET_IFACE/wireless" ]] || return 0
+    NET_WIFI_SIGNAL=""; NET_WIFI_SIGNAL_LABEL="Signal"
+    NET_WIFI_BAND=""; NET_WIFI_CHANNEL=""; NET_POWERSAVE=""
+    [[ -n "$NET_IFACE" ]] || return 0
+    local iface="/sys/class/net/$NET_IFACE"
+    [[ -d "$iface/phy80211" || -d "$iface/wireless" ]] || return 0
     NET_WIFI=1
-    local wline iw_out freq
-    local -a wfields
-    if [[ -r /proc/net/wireless ]]; then
-        # Match the interface field-wise; a name with a dot is not a regex
-        while IFS= read -r wline; do
-            read -ra wfields <<< "$wline"
-            [[ "${wfields[0]:-}" == "${NET_IFACE}:" ]] || continue
-            # A live level (dBm) ends in a dot; an MLO or unassociated link prints a bare 0
-            [[ "${wfields[3]:-}" =~ ^(-?[0-9]+)\.$ ]] && NET_WIFI_SIGNAL="${BASH_REMATCH[1]}"
-            break
+    local line freq iw_out link_out associated=0 signal_label="Station signal"
+    if command -v iw >/dev/null 2>&1 && link_out=$(LC_ALL=C timeout -k 1s 1s iw dev "$NET_IFACE" link 2>/dev/null); then
+        while IFS= read -r line; do
+            case $line in
+                "Connected to "*) associated=1 ;;
+                "MLD "*" stats:") signal_label="MLD signal" ;;
+            esac
+            if [[ "$line" =~ ^[[:space:]]*signal:[[:space:]]+(-?[0-9]+)[[:space:]]+dBm[[:space:]]*$ ]]; then
+                NET_WIFI_SIGNAL=${BASH_REMATCH[1]}
+                NET_WIFI_SIGNAL_LABEL=$signal_label
+            fi
+        done <<< "$link_out"
+        # Authenticated-only, IBSS and disconnected output do not confirm a station association.
+        if (( ! associated )); then NET_WIFI_SIGNAL=""; return 0; fi
+        iw_out=$(LC_ALL=C timeout -k 1s 1s iw dev "$NET_IFACE" info 2>/dev/null) || iw_out=""
+        while IFS= read -r line; do
+            # iw prints an optional fractional MHz offset. Keep the primary frequency, not center1.
+            if [[ "$line" =~ ^[[:space:]]*channel[[:space:]]+([0-9]+)[[:space:]]+\(([0-9]+)(\.[0-9]+)?[[:space:]]+MHz\) ]]; then
+                NET_WIFI_CHANNEL=${BASH_REMATCH[1]}
+                freq=$((10#${BASH_REMATCH[2]}))
+                if (( freq >= 2400 && freq < 2500 )); then NET_WIFI_BAND=2.4
+                elif (( freq >= 4900 && freq < 5925 )); then NET_WIFI_BAND=5
+                elif (( freq >= 5925 && freq <= 7125 )); then NET_WIFI_BAND=6
+                elif (( freq >= 57000 && freq <= 71000 )); then NET_WIFI_BAND=60; fi
+                break
+            fi
+        done <<< "$iw_out"
+        iw_out=$(LC_ALL=C timeout -k 1s 1s iw dev "$NET_IFACE" get power_save 2>/dev/null) || iw_out=""
+        if [[ "$iw_out" =~ ^Power[[:space:]]save:[[:space:]](on|off)$ ]]; then NET_POWERSAVE=${BASH_REMATCH[1]}; fi
+    fi
+    if [[ -z "$NET_WIFI_SIGNAL" && -r /proc/net/wireless ]]; then
+        local ifname level
+        while read -r ifname _ _ level _; do
+            if [[ "$ifname" == "${NET_IFACE}:" && "$level" =~ ^(-[0-9]+)\.?$ ]]; then
+                NET_WIFI_SIGNAL=${BASH_REMATCH[1]}; break
+            fi
         done < /proc/net/wireless
     fi
-    command -v iw >/dev/null 2>&1 || return 0
-    if [[ -z "$NET_WIFI_SIGNAL" ]]; then
-        # iw link prints the station signal, MLO links included; Not connected. prints none
-        NET_WIFI_SIGNAL=$(iw dev "$NET_IFACE" link 2>/dev/null \
-            | awk '$1 == "signal:" && $2 ~ /^-?[0-9]+$/ {print $2; exit}') || NET_WIFI_SIGNAL=""
+    return 0
+}
+
+# Compare the first root ext4 fstab entry with the installer rewrite and the live mount.
+collect_root_options() {
+    local live=$1 configured opt
+    STOR_OPTS_OK=""; STOR_OPTS_TOTAL=""; STOR_OPTS_MISSING=""; STOR_FSTAB_MISSING=""; STOR_FSTAB_ISSUES=""
+    [[ $STOR_FSTYPE == ext4 ]] || return 0
+    configured=$(findmnt -snr -t ext4 -M / -o OPTIONS 2>/dev/null) || return 0
+    configured=${configured%%$'\n'*}
+    if [[ -z $configured || $configured =~ ^[0-9]+$ ]]; then
+        STOR_FSTAB_ISSUES="missing or numeric-only options field"
+        return 0
     fi
-    iw_out=$(iw dev "$NET_IFACE" info 2>/dev/null) || iw_out=""
-    if [[ -n "$iw_out" ]]; then
-        NET_WIFI_CHANNEL=$(awk '/channel/{for(i=1;i<=NF;i++) if($i=="channel"){print $(i+1); exit}}' <<< "$iw_out")
-        freq=$(sed -n 's/.*(\([0-9]\+\) MHz).*/\1/p' <<< "$iw_out" | head -n 1) || freq=""
-        if [[ -n "$freq" ]]; then
-            if (( freq < 3000 )); then NET_WIFI_BAND="2.4"
-            elif (( freq < 5900 )); then NET_WIFI_BAND="5"
-            else NET_WIFI_BAND="6"; fi
+
+    for opt in defaults relatime atime strictatime nolazytime; do
+        if [[ ",$configured," == *",$opt,"* ]]; then
+            STOR_FSTAB_ISSUES+="${STOR_FSTAB_ISSUES:+$'\n'}remove $opt"
         fi
+    done
+    if [[ ",$configured," == *,commit=*,commit=*,* ]]; then
+        STOR_FSTAB_ISSUES+="${STOR_FSTAB_ISSUES:+$'\n'}multiple commit= entries"
     fi
-    # iw prints power save only from get power_save, and with a capital P
-    NET_POWERSAVE=$(iw dev "$NET_IFACE" get power_save 2>/dev/null \
-        | awk -F': ' '/[Pp]ower save:/{print $2; exit}') || NET_POWERSAVE=""
+
+    STOR_OPTS_TOTAL=0
+    for opt in "${EXPECT_FSTAB_OPTS[@]}"; do
+        if [[ ",$configured," != *",$opt,"* ]]; then
+            STOR_FSTAB_MISSING+="${STOR_FSTAB_MISSING:+ }$opt"
+            continue
+        fi
+        STOR_OPTS_TOTAL=$((STOR_OPTS_TOTAL + 1))
+        [[ -n $live ]] || continue
+        if [[ ",$live," == *",$opt,"* ]]; then
+            STOR_OPTS_OK=$((STOR_OPTS_OK + 1))
+        else
+            STOR_OPTS_OK=${STOR_OPTS_OK:-0}
+            STOR_OPTS_MISSING+="${STOR_OPTS_MISSING:+ }$opt"
+        fi
+    done
     return 0
 }
 
 collect_storage() {
-    local df_out
-    local -a df_fields
-    df_out=$(df -B1 --output=size,used,pcent / 2>/dev/null | tail -n 1) || df_out=""
-    if [[ -n "$df_out" ]]; then
-        read -ra df_fields <<< "$df_out"
-        STOR_ROOT_TOTAL=$(( df_fields[0] / 1073741824 ))   # bytes -> GiB
-        STOR_ROOT_USED=$(( df_fields[1] / 1073741824 ))
-        STOR_ROOT_PCT="${df_fields[2]%\%}"
+    local row total used pct opts devno path prev_disk=$STOR_DISK
+    STOR_ROOT_TOTAL=""; STOR_ROOT_USED=""; STOR_ROOT_PCT=""
+    row=$(LC_ALL=C df -B1 --output=size,used,pcent / 2>/dev/null) || row=""
+    read -r total used pct <<< "${row##*$'\n'}"
+    if [[ "$total" =~ ^[0-9]{1,18}$ && "$used" =~ ^[0-9]{1,18}$ && "$pct" =~ ^[0-9]+%$ ]]; then
+        STOR_ROOT_TOTAL=$((10#$total / 1073741824))
+        STOR_ROOT_USED=$((10#$used / 1073741824))
+        STOR_ROOT_PCT=${pct%\%}
     fi
 
-    # The profile rewrites ext4 rows to noatime,lazytime,commit=10 — check live
-    STOR_FSTYPE=$(findmnt -no FSTYPE / 2>/dev/null) || STOR_FSTYPE="?"
-    local opts opt
-    opts=$(findmnt -no OPTIONS / 2>/dev/null) || opts=""
-    STOR_OPTS_OK=0
-    STOR_OPTS_MISSING=""
-    for opt in "${EXPECT_FSTAB_OPTS[@]}"; do
-        if [[ ",$opts," == *",$opt,"* ]]; then
-            STOR_OPTS_OK=$((STOR_OPTS_OK + 1))
-        else
-            STOR_OPTS_MISSING+="${STOR_OPTS_MISSING:+ }$opt"
-        fi
-    done
+    row=$(findmnt -nr -T / -o FSTYPE,MAJ:MIN,OPTIONS 2>/dev/null) || row=""
+    read -r STOR_FSTYPE devno opts <<< "$row"
+    collect_root_options "$opts"
+    STOR_FSTYPE=${STOR_FSTYPE:-?}
 
-    local root_dev
-    root_dev=$(findmnt -no SOURCE / 2>/dev/null | sed 's|/dev/||; s|\[.*||') || root_dev=""
-    STOR_DISK="${root_dev%%[0-9]*}"
-    [[ "$root_dev" == nvme* ]] && STOR_DISK="${root_dev%%p[0-9]*}"
-
-    # 99-ry-perf.rules pins the NVMe scheduler to none, outranking the vendor kyber
-    STOR_SCHED="?"
-    if [[ -n "$STOR_DISK" && -r "/sys/block/$STOR_DISK/queue/scheduler" ]]; then
+    # Match the mount's device number, including mapper aliases; follow a partition to its parent.
+    STOR_DISK=""; STOR_SCHED='?'
+    if [[ "$devno" =~ ^[0-9]+:[0-9]+$ && -e "/sys/dev/block/$devno" ]]; then
+        path=$(readlink -f -- "/sys/dev/block/$devno") || path=""
+        if [[ -f "$path/partition" ]]; then path=${path%/*}; fi
+        if [[ -n "$path" && -d "/sys/block/${path##*/}" ]]; then STOR_DISK=${path##*/}; fi
+    fi
+    if [[ -n "$STOR_DISK" ]]; then
         local sched
-        sched=$(read_sysfs "/sys/block/$STOR_DISK/queue/scheduler" "")
-        if [[ "$sched" =~ \[([a-z-]+)\] ]]; then
-            STOR_SCHED="${BASH_REMATCH[1]}"
-        elif [[ -n "$sched" ]]; then
-            STOR_SCHED="${sched%% *}"
-        fi
+        sched=$(read_sysfs "/sys/block/$STOR_DISK/queue/scheduler")
+        if [[ "$sched" =~ \[([a-zA-Z0-9_-]+)\] ]]; then STOR_SCHED=${BASH_REMATCH[1]}
+        elif [[ "$sched" =~ ^[a-zA-Z0-9_-]+$ ]]; then STOR_SCHED=$sched; fi
     fi
-
+    if [[ "$prev_disk" != "$STOR_DISK" ]]; then PREV_IO_TIME=0; fi
     collect_storage_io
-    return 0
 }
 
 collect_storage_io() {
-    [[ -n "$STOR_DISK" && -r /proc/diskstats ]] || return 0
-    local ds_line now dt cur_read cur_write d_read d_write
-    local -a ds
-    ds_line=$(awk -v d="$STOR_DISK" '$3 == d {print; exit}' /proc/diskstats 2>/dev/null) || ds_line=""
-    [[ -n "$ds_line" ]] || return 0
-    read -ra ds <<< "$ds_line"
+    local sectors_read sectors_written now dt
+    STOR_IO_READ=""; STOR_IO_WRITE=""
+    # Linux block stat fields 3 and 7 count 512-byte sectors, even on a 4Kn drive.
+    if [[ -z "$STOR_DISK" ]] || ! { read -r _ _ sectors_read _ _ _ sectors_written _ < "/sys/block/$STOR_DISK/stat"; } 2>/dev/null \
+        || [[ ! "$sectors_read" =~ ^[0-9]+$ || ! "$sectors_written" =~ ^[0-9]+$ ]]; then
+        PREV_IO_TIME=0
+        return 0
+    fi
     clock_ms
     now=$CLOCK_MS
-    cur_read=$(( ds[5] * 512 ))    # sectors read
-    cur_write=$(( ds[9] * 512 ))   # sectors written
-    # Rate off the measured window, not INTERVAL — r and +/- move the cadence
-    if (( PREV_IO_TIME > 0 )); then
-        dt=$((now - PREV_IO_TIME))
-        if (( dt > 0 )); then
-            d_read=$((cur_read - PREV_IO_READ))
-            d_write=$((cur_write - PREV_IO_WRITE))
-            (( d_read < 0 )) && d_read=0
-            (( d_write < 0 )) && d_write=0
-            STOR_IO_READ=$(( d_read * 1000 / dt / 1048576 ))     # MiB/s
-            STOR_IO_WRITE=$(( d_write * 1000 / dt / 1048576 ))
-        fi
+    dt=$((now - PREV_IO_TIME))
+    if (( PREV_IO_TIME > 0 && dt > 0 && sectors_read >= PREV_IO_READ && sectors_written >= PREV_IO_WRITE )); then
+        STOR_IO_READ=$(( (sectors_read - PREV_IO_READ) * 1000 / dt / 2048 ))
+        STOR_IO_WRITE=$(( (sectors_written - PREV_IO_WRITE) * 1000 / dt / 2048 ))
     fi
-    PREV_IO_READ=$cur_read
-    PREV_IO_WRITE=$cur_write
+    PREV_IO_READ=$sectors_read
+    PREV_IO_WRITE=$sectors_written
     PREV_IO_TIME=$now
-    return 0
 }
 
 collect_systemd() {
     SYS_PRESENT=0
-    command -v systemctl >/dev/null 2>&1 || return 0
-    SYS_PRESENT=1
-    local failed_out
     SYS_FAILED_UNITS=""
-    SYS_FAILED_COUNT=0
-    failed_out=$(systemctl --failed --no-legend --plain 2>/dev/null) || failed_out=""
-    if [[ -n "$failed_out" ]]; then
-        SYS_FAILED_COUNT=$(wc -l <<< "$failed_out")
-        SYS_FAILED_UNITS=$(awk 'NR<=10{print $1}' <<< "$failed_out")
-    fi
-
-    SYS_BOOT_TIME=$(systemd-analyze 2>/dev/null | awk -F'= ' 'NR==1{print $2; exit}') || SYS_BOOT_TIME=""
-    [[ -n "$SYS_BOOT_TIME" ]] || SYS_BOOT_TIME="?"
-    SYS_TIMER_COUNT=$(systemctl list-timers --no-legend 2>/dev/null | wc -l) || SYS_TIMER_COUNT=0
-
-    if (( PROFILE_TICK % PROFILE_EVERY == 0 )); then
-        collect_profile_units
-    fi
-    PROFILE_TICK=$((PROFILE_TICK + 1))
-
+    SYS_FAILED_COUNT=""
+    SYS_TIMER_COUNT=""
     SYS_JOURNAL_ERRORS=""
-    if command -v journalctl >/dev/null 2>&1; then
-        SYS_JOURNAL_ERRORS=$(journalctl -p err --since "5 min ago" --no-pager -q -o short-monotonic 2>/dev/null | tail -n 5) || SYS_JOURNAL_ERRORS=""
+    local failed timers boot
+    # Even a host with systemctl installed can have no reachable system manager.
+    if ! failed=$(system_probe systemctl list-units --state=failed --plain --no-legend --no-pager 2>/dev/null); then
+        PROFILE_TICK=0
+        return 0
+    fi
+    SYS_PRESENT=1
+    SYS_FAILED_COUNT=$(awk 'NF {n++} END {print n+0}' <<< "$failed")
+    SYS_FAILED_UNITS=$(awk 'NF {print $1}' <<< "$failed")
+    if timers=$(system_probe systemctl list-units --type=timer --state=active --plain --no-legend --no-pager 2>/dev/null); then
+        SYS_TIMER_COUNT=$(awk 'NF {n++} END {print n+0}' <<< "$timers")
+    fi
+
+    if (( PROFILE_TICK == 0 )); then
+        collect_profile_units
+        if [[ -z "$SYS_BOOT_TIME" ]] && boot=$(system_probe systemd-analyze --no-pager time 2>/dev/null); then
+            boot=${boot%%$'\n'*}
+            if [[ "$boot" == "Startup finished in "* ]]; then
+                SYS_BOOT_TIME=${boot##*= }
+                SYS_BOOT_TIME=${SYS_BOOT_TIME#Startup finished in }
+                SYS_BOOT_TIME=${SYS_BOOT_TIME%.}
+            fi
+        fi
+    fi
+    PROFILE_TICK=$(( (PROFILE_TICK + 1) % PROFILE_EVERY ))
+    if (( FOCUSED_PANEL == 5 && DETAIL_LEVEL == 1 )); then
+        SYS_JOURNAL_ERRORS=$(system_probe journalctl --boot=0 --priority=err --since="5 minutes ago" \
+            --lines=5 --no-pager --quiet --output=short-monotonic 2>/dev/null) || SYS_JOURNAL_ERRORS=""
     fi
     return 0
 }
 
-# Oneshot nftables.service reads inactive after a clean load: it counts if enabled, started, exit 0
-unit_settled() {
-    local unit=$1 state=$2 props
-    [[ "$state" == "active" ]] && return 0
-    [[ "$unit" == "nftables.service" && "$state" == "inactive" ]] || return 1
-    props=$'\n'$(systemctl show -p UnitFileState -p ExecMainStartTimestampMonotonic \
-        -p ExecMainStatus "$unit" 2>/dev/null)$'\n' || return 1
-    [[ "$props" == *$'\nUnitFileState=enabled\n'* && "$props" == *$'\nExecMainStatus=0\n'* \
-        && "$props" != *$'\nExecMainStartTimestampMonotonic=0\n'* ]]
+# Bound external manager, journal and firewall queries even when the bus is stalled.
+system_probe() {
+    LC_ALL=C SYSTEMD_COLORS=0 timeout --kill-after=0.25s 1s "$@" </dev/null
 }
 
-# EXPECT_SERVICES must read active (nftables: see unit_settled), EXPECT_MASK masked
-collect_profile_units() {
-    local unit state
-    SYS_SVC_OK=0
-    SYS_SVC_BAD=""
-    for unit in "${EXPECT_SERVICES[@]}"; do
-        state=$(systemctl is-active "$unit" 2>/dev/null) || true
-        if unit_settled "$unit" "$state"; then
-            SYS_SVC_OK=$((SYS_SVC_OK + 1))
-        else
-            SYS_SVC_BAD+="${SYS_SVC_BAD:+$'\n'}$unit (${state:-unknown})"
+# 0 confirmed, 1 mismatch, 2 unverified, 3 inapplicable. The detail goes to the unit list.
+profile_unit_verdict() {
+    local kind=$1 unit=$2 load=$3 active=$4 file=$5
+    if [[ -z "$load" || -z "$active" ]]; then
+        printf 'unverified: unit data unavailable'; return 2
+    fi
+    if [[ "$kind" == mask ]]; then
+        case "$active" in
+            active|activating|reloading|refreshing)
+                printf '%s, %s' "${file:-$load}" "$active"; return 1 ;;
+        esac
+        if [[ "$load" == not-found ]]; then printf 'n/a: absent'; return 3; fi
+        if [[ -z "$file" ]]; then printf 'unverified: no unit-file state'; return 2; fi
+        [[ "$file" == masked ]] && return 0
+        printf '%s, %s' "$file" "$active"; return 1
+    fi
+
+    if [[ "$load" == not-found ]]; then
+        if [[ "$unit" == nftables.service ]]; then printf 'not installed'; return 1; fi
+        printf 'n/a: not installed'; return 3
+    fi
+    if [[ -z "$file" ]]; then printf 'unverified: no unit-file state'; return 2; fi
+    if [[ "$file" != enabled || "$load" != loaded ]]; then
+        printf '%s, %s, %s' "$load" "$file" "$active"; return 1
+    fi
+    if [[ "$unit" == nftables.service ]]; then
+        case "$active" in
+            active|reloading|refreshing|inactive) ;;
+            *) printf '%s, %s' "$file" "$active"; return 1 ;;
+        esac
+        local chain rc=0
+        if ! command -v nft >/dev/null 2>&1; then printf 'unverified: nft unavailable'; return 2; fi
+        chain=$(system_probe nft list chain inet filter input 2>&1) || rc=$?
+        if (( rc )); then
+            if (( rc == 1 )) && [[ "$chain" == *"No such file or directory"* ]]; then
+                printf 'input chain absent'; return 1
+            fi
+            printf 'unverified: cannot read input chain'; return 2
         fi
-    done
-    SYS_MASK_OK=0
-    SYS_MASK_BAD=""
-    for unit in "${EXPECT_MASK[@]}"; do
-        state=$(systemctl is-enabled "$unit" 2>/dev/null) || true
-        if [[ "$state" == "masked" ]]; then
-            SYS_MASK_OK=$((SYS_MASK_OK + 1))
+        # A successful empty or unrecognized reply gives no live policy evidence.
+        if ! awk '/^[[:space:]]*chain input \{/ {seen=1} END {exit !seen}' <<< "$chain"; then
+            printf 'unverified: no input chain data'; return 2
+        fi
+        # Match the base-chain declaration. A rule comment can contain the same words.
+        if awk '/^[[:space:]]*type filter hook input[[:space:]][^;]*;[[:space:]]*policy drop;/ {found=1} END {exit !found}' <<< "$chain"; then
+            return 0
+        fi
+        printf 'input chain lacks policy drop'; return 1
+    fi
+    case "$active" in active|reloading|refreshing) return 0 ;; esac
+    if [[ "$unit" == bluetooth.service && "$active" == inactive && ! -d /sys/class/bluetooth ]]; then
+        printf 'n/a: no Bluetooth controller'; return 3
+    fi
+    printf '%s, %s' "$file" "$active"; return 1
+}
+
+collect_profile_units() {
+    local props unit load active file kind result reason list ok total unknown name
+    local -a units
+    local -A records=()
+    # Some versions return nonzero for not-found units while still giving usable
+    # properties. Match by Id or Names instead of assuming argument or field order.
+    props=$(system_probe systemctl show --no-pager --all --property=Id,Names,LoadState,ActiveState,UnitFileState \
+        -- "${EXPECT_SERVICES[@]}" "${EXPECT_MASK[@]}" 2>/dev/null) || :
+    while IFS='|' read -r name load active file; do
+        [[ "$name" =~ ^[a-zA-Z0-9_.@-]+$ ]] || continue
+        records["$name"]="$load|$active|$file"
+    done < <(awk 'BEGIN {RS=""; FS="\n"} {
+        id=names=load=active=file=""
+        for (i=1; i<=NF; i++) {
+            if ($i ~ /^Id=/) id=substr($i,4)
+            else if ($i ~ /^Names=/) names=substr($i,7)
+            else if ($i ~ /^LoadState=/) load=substr($i,11)
+            else if ($i ~ /^ActiveState=/) active=substr($i,13)
+            else if ($i ~ /^UnitFileState=/) file=substr($i,15)
+        }
+        n=split(id " " names,a," ")
+        for (i=1; i<=n; i++) print a[i] "|" load "|" active "|" file
+    }' <<< "$props")
+
+    for kind in service mask; do
+        if [[ "$kind" == service ]]; then units=("${EXPECT_SERVICES[@]}"); else units=("${EXPECT_MASK[@]}"); fi
+        ok=0; total=${#units[@]}; unknown=0; list=""
+        for unit in "${units[@]}"; do
+            IFS='|' read -r load active file <<< "${records[$unit]-}"
+            result=0
+            reason=$(profile_unit_verdict "$kind" "$unit" "$load" "$active" "$file") || result=$?
+            case "$result" in
+                0) ok=$((ok + 1)); continue ;;
+                2) unknown=$((unknown + 1)) ;;
+                3) total=$((total - 1)) ;;
+            esac
+            list+="${list:+$'\n'}$unit ($reason)"
+        done
+        if [[ "$kind" == service ]]; then
+            SYS_SVC_OK=$ok; SYS_SVC_TOTAL=$total; SYS_SVC_UNKNOWN=$unknown; SYS_SVC_BAD=$list
         else
-            SYS_MASK_BAD+="${SYS_MASK_BAD:+$'\n'}$unit (${state:-unknown})"
+            SYS_MASK_OK=$ok; SYS_MASK_TOTAL=$total; SYS_MASK_UNKNOWN=$unknown; SYS_MASK_BAD=$list
         fi
     done
     return 0
@@ -834,12 +1064,10 @@ collect_profile_units() {
 
 # collect_cpu and collect_gpu read the temperatures and socket draw; here only nodes an APU may lack
 collect_thermal() {
-    THERM_FAN=""
-    THERM_TDP=""
+    THERM_FAN=""; THERM_TDP=""
     [[ -n "$HWMON_AMDGPU" ]] || return 0
-    [[ -r "$HWMON_AMDGPU/fan1_input" ]] && THERM_FAN=$(read_sysfs "$HWMON_AMDGPU/fan1_input" 0)
-    [[ -r "$HWMON_AMDGPU/power1_cap" ]] && THERM_TDP=$(( $(read_sysfs "$HWMON_AMDGPU/power1_cap" 0) / 1000000 ))
-    return 0
+    read_number "$HWMON_AMDGPU/fan1_input"; THERM_FAN=$NUMBER
+    read_number "$HWMON_AMDGPU/power1_cap" 1000000; THERM_TDP=$NUMBER
 }
 
 collect_all() {
@@ -853,588 +1081,534 @@ collect_all() {
 }
 
 # ── RENDERING HELPERS ──
-goto() { printf '\e[%d;%dH' "$1" "$2"; }
-
-clear_content() { printf '\e[2J\e[H'; }
-
-# PUT_EDGE clips each line, so a long one neither runs into the neighboring panel nor past the edge
-put() {
-    local row=$1 col=$2 color=$3
-    shift 3
-    local text="$*"
-    if (( PUT_EDGE > 0 )); then
-        local plain=${text//$'\e['*([0-9;])m/} avail=$((PUT_EDGE - col + 1))
-        (( avail > 0 )) || return 0
-        if (( ${#plain} > avail )); then
-            clip_visible "$text" "$avail"
-            text=$CLIPPED
-        fi
+# Untrusted diagnostic and device text must occupy one line with a predictable cell width.
+# Bash's C-locale quoting preserves non-ASCII and control bytes as readable escapes.
+terminal_literal() {
+    local LC_ALL=C
+    if [[ $1 == *[![:print:]]* ]]; then
+        printf -v TERM_LITERAL '%q' "$1"
+    else
+        TERM_LITERAL=$1
     fi
-    goto "$row" "$col"
-    printf '%s%s%s' "$color" "$text" "$C_RESET"
 }
 
-# Cut text to n visible columns, carrying SGR escapes through uncounted
+# Clip trusted single-cell text. Only SGR attributes generated by this script occur here.
 clip_visible() {
-    local text=$1 n=$2 i=0 j seen=0 len
-    len=${#text}   # not on the local line: bash expands every local value before assigning any
+    local text=$1 available=$2 sgr chunk
     CLIPPED=""
-    while (( i < len && seen < n )); do
-        if [[ "${text:i:1}" == $'\e' ]]; then
-            j=$i
-            while (( j < len )) && [[ "${text:j:1}" != "m" ]]; do j=$((j + 1)); done
-            CLIPPED+=${text:i:j-i+1}
-            i=$((j + 1))
+    while [[ -n $text ]] && (( available > 0 )); do
+        if [[ $text == $'\e['+([0-9\;])m* ]]; then
+            sgr=${text%%m*}m
+            CLIPPED+=$sgr
+            text=${text#*m}
+        elif [[ $text == $'\e'* ]]; then
+            CLIPPED+='?'
+            text=${text:1}
+            available=$((available - 1))
         else
-            CLIPPED+=${text:i:1}
-            i=$((i + 1))
-            seen=$((seen + 1))
+            chunk=${text%%$'\e'*}
+            CLIPPED+=${chunk:0:available}
+            available=$((available - ${#chunk}))
+            text=${text#"$chunk"}
         fi
     done
-    return 0
 }
 
-# Append a status-bar segment only while its visible width still fits COLS
+# Compose the complete frame before writing it, keeping scrolling and clipping local to panels.
+put() {
+    local row=$1 col=$2 color=$3 text=$4 plain available
+    if (( FOCUSED_PANEL > 0 && row > 3 )); then
+        (( row > last_row )) && last_row=$row
+        row=$((row - PANEL_SCROLL))
+        (( row > 3 )) || return 0
+    fi
+    (( row >= 1 && row <= ROWS - 2 && col >= 1 && col <= PUT_EDGE )) || return 0
+    available=$((PUT_EDGE - col + 1))
+    plain=${text//$'\e['*([0-9;])m/}
+    if (( ${#plain} > available )); then
+        clip_visible "$text" "$available"
+        text=$CLIPPED
+    fi
+    frame+=$'\e['${row}';'${col}'H'${color}${text}${C_RESET}
+}
+
+# Status segments form a prefix in priority order.
 sb_add() {
     local plain=${1//$'\e['*([0-9;])m/}
-    (( SB_USED + ${#plain} <= COLS )) || return 0
-    SB_OUT+=$1
-    SB_USED=$((SB_USED + ${#plain}))
-    return 0
+    if (( SB_USED + ${#plain} > COLS )); then
+        SB_USED=$COLS
+    else
+        SB_OUT+=$1
+        SB_USED=$((SB_USED + ${#plain}))
+    fi
 }
 
-# The k10temp channels beyond Tctl, labeled — empty on a part that exposes Tctl alone
-k10temp_extra() {
-    local i out=""
-    for ((i = 0; i < ${#CPU_TEMPS[@]}; i++)); do
-        [[ "${CPU_TEMP_LABELS[$i]}" == "Tctl" ]] && continue
-        out+="${out:+  }${CPU_TEMP_LABELS[$i]} ${CPU_TEMPS[$i]}°C"
-    done
-    printf '%s\n' "$out"
+# Empty numeric samples always stay distinct from a measured zero.
+color_threshold() {
+    local value=$1 warn=$2 crit=$3
+    if [[ -z $value ]]; then printf '%s' "$C_DIM"
+    elif (( value >= crit )); then printf '%s' "$C_RED"
+    elif (( value >= warn )); then printf '%s' "$C_YELLOW"
+    else printf '%s' "$C_GREEN"; fi
+}
+
+reading() {
+    local value=$1 unit=$2 color=${3:-}
+    if [[ -z $value ]]; then printf '%s?%s' "$C_DIM" "$C_RESET"
+    else printf '%s%s%s%s' "$color" "$value" "$unit" "$C_RESET"; fi
+}
+
+expected() {
+    local value=$1 target=$2 color=$C_YELLOW
+    case $value in
+        ''|'?'|unknown|"$target (partial)") color=$C_DIM ;;
+        "$target") color=$C_GREEN ;;
+    esac
+    printf '%s%s%s' "$color" "${value:-?}" "$C_RESET"
+}
+
+tally() {
+    local met=$1 total=$2 unknown=${3:-0} color
+    if [[ -z $total ]]; then printf '%s?%s' "$C_DIM" "$C_RESET"; return; fi
+    if (( total == 0 )); then printf '%sn/a%s' "$C_DIM" "$C_RESET"; return; fi
+    if [[ -z $met ]]; then printf '%s?%s' "$C_DIM" "$C_RESET"; return; fi
+    if (( met == total )); then color=$C_GREEN
+    elif (( met + unknown == total )); then color=$C_YELLOW
+    else color=$C_RED; fi
+    printf '%s%d/%d%s' "$color" "$met" "$total" "$C_RESET"
 }
 
 fmt_rate() {
     local kb=$1
-    if (( kb >= 1024 )); then
-        printf '%d.%d MiB/s' $((kb / 1024)) $(( (kb % 1024) * 10 / 1024 ))
-    else
-        printf '%d KiB/s' "$kb"
-    fi
-}
-
-# Green below warn, yellow to crit, red at or above crit
-color_threshold() {
-    local val=$1 warn=$2 crit=$3
-    if (( val >= crit )); then printf '%s' "$C_RED"
-    elif (( val >= warn )); then printf '%s' "$C_YELLOW"
-    else printf '%s' "$C_GREEN"; fi
-}
-
-# Green when the live value equals the value ry-install deploys
-color_expect() {
-    if [[ "$1" == "$2" ]]; then printf '%s' "$C_GREEN"; else printf '%s' "$C_YELLOW"; fi
-}
-
-color_count() {
-    if (( $1 == $2 )); then printf '%s' "$C_GREEN"; else printf '%s' "$C_RED"; fi
+    if [[ -z $kb ]]; then printf '?'
+    elif (( kb >= 1024 )); then printf '%d.%d MiB/s' "$((kb / 1024))" "$((kb % 1024 * 10 / 1024))"
+    else printf '%d KiB/s' "$kb"; fi
 }
 
 cpu_load_avg() {
-    local sum=0 count=0 id
+    local sum=0 count=0 id value
     for id in "${CPU_IDS[@]}"; do
-        sum=$((sum + ${CPU_LOAD[$id]:-0}))
+        value=${CPU_LOAD[id]:-}
+        [[ -n $value ]] || continue
+        sum=$((sum + value))
         count=$((count + 1))
     done
-    if (( count > 0 )); then printf '%d\n' $((sum / count)); else printf '0\n'; fi
+    if (( count > 0 )); then printf '%d' "$((sum / count))"; fi
+    return 0
+}
+
+utilization() {
+    reading "$1" '%' "$(color_threshold "$1" 60 90)"
+}
+
+wifi_signal() {
+    local magnitude=${NET_WIFI_SIGNAL#-} color=$C_DIM
+    if [[ $magnitude =~ ^[0-9]{1,3}$ ]]; then
+        color=$(color_threshold "$((10#$magnitude))" 60 75)
+    fi
+    reading "$NET_WIFI_SIGNAL" ' dBm' "$color"
+}
+
+cpu_temperature() {
+    reading "$1" "$degrees" "$(color_threshold "$1" "$((BIOS_TJMAX - 20))" "$BIOS_TJMAX")"
+}
+
+# Only the target APU's PPT channel can be compared with its profile socket-power reference.
+socket_power() {
+    if [[ $GPU_IS_STRIX == 1 && $GPU_POWER_LABEL == PPT ]]; then
+        reading "$GPU_POWER" W "$(color_threshold "$GPU_POWER" "$((BIOS_PPT_CEILING * 9 / 10))" "$((BIOS_PPT_CEILING + 5))")"
+        printf '/%dW' "$BIOS_PPT_CEILING"
+    else
+        reading "$GPU_POWER" W
+    fi
+}
+
+mount_tally() {
+    if [[ -n $STOR_FSTYPE && $STOR_FSTYPE != '?' && $STOR_FSTYPE != ext4 ]]; then
+        printf 'n/a'
+    else
+        tally "$STOR_OPTS_OK" "$STOR_OPTS_TOTAL"
+    fi
+}
+
+scheduler_value() {
+    if [[ $STOR_DISK == nvme* ]]; then expected "$STOR_SCHED" "$EXPECT_IO_SCHED"
+    else printf '%s' "${STOR_SCHED:-?}"; fi
 }
 
 render_panel_header() {
-    local row=$1 col=$2 width=$3 title=$4
-    put "$row" "$col" "${C_BOLD}${C_CYAN}" "$title"
-    local title_len=${#title}
-    local remain=$((width - title_len))
-    if (( remain > 1 )); then
-        # tr would truncate the box-drawing byte string to its first byte
-        local pad
-        printf -v pad '%*s' "$((remain - 1))" ''
-        goto "$row" $((col + title_len + 1))
-        printf '%s%s%s' "$C_DIM" "${pad// /─}" "$C_RESET"
+    local row=$1 col=$2 width=$3 title=$4 pad
+    local remaining=$((width - ${#title} - 1))
+    if (( remaining > 0 )); then
+        printf -v pad '%*s' "$remaining" ''
+        title+=" ${C_RESET}${C_DIM}${pad// /$rule}"
     fi
-    return 0
+    put "$row" "$col" "${C_BOLD}${C_CYAN}" "$title"
 }
 
-# ── GRID PANELS ──
 render_cpu_panel() {
-    local r=$1 c=$2 w=$3 h=$4
-    render_panel_header "$r" "$c" "$w" "CPU"
-    local load_avg tc
-    load_avg=$(cpu_load_avg)
-    tc=$(color_threshold "$CPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")
-    put $((r+1)) "$c" "$C_WHITE" "$(printf 'Avg: %-5s MHz  Load: %s%3d%%%s' "$CPU_FREQ_AVG" "$(color_threshold "$load_avg" 60 90)" "$load_avg" "$C_RESET")"
-    put $((r+2)) "$c" "$C_WHITE" "$(printf 'Temp: %s%3d°C%s     Gov: %s%s%s' "$tc" "$CPU_TEMP" "$C_RESET" "$(color_expect "$CPU_GOVERNOR" "$EXPECT_GOVERNOR")" "$CPU_GOVERNOR" "$C_RESET")"
-    put $((r+3)) "$c" "$C_WHITE" "$(printf 'EPP: %s%-12s%s CPUs: %d' "$(color_expect "$CPU_EPP" "$EXPECT_EPP")" "$CPU_EPP" "$C_RESET" "$CPU_CORES")"
+    local r=$1 c=$2 w=$3 h=$4 id cores=""
+    render_panel_header "$r" "$c" "$w" CPU
+    put $((r+1)) "$c" "$C_WHITE" "Avg: $(reading "$CPU_FREQ_AVG" ' MHz')  Load: $(utilization "$load_avg")"
+    put $((r+2)) "$c" "$C_WHITE" "Temp: $(cpu_temperature "$CPU_TEMP")  Gov: $(expected "$CPU_GOVERNOR" "$EXPECT_GOVERNOR")"
+    put $((r+3)) "$c" "$C_WHITE" "EPP: $(expected "$CPU_EPP" "$EXPECT_EPP")  CPUs: ${CPU_CORES:-?}"
     if (( h > 4 )); then
-        local core_str="" id
-        for id in "${CPU_IDS[@]:0:8}"; do
-            core_str+="$(printf 'C%d:%4d ' "$id" "${CPU_FREQS[$id]:-0}")"
-        done
-        (( CPU_CORES > 8 )) && core_str+="..."
-        put $((r+4)) "$c" "$C_DIM" "${core_str:0:$w}"
+        for id in "${CPU_IDS[@]:0:8}"; do cores+="cpu$id:${CPU_FREQS[id]:-?} "; done
+        put $((r+4)) "$c" "$C_DIM" "$cores"
     fi
-    return 0
 }
 
 render_gpu_panel() {
-    local r=$1 c=$2 w=$3 h=$4
-    render_panel_header "$r" "$c" "$w" "GPU"
-    if [[ -z "$GPU_DRM" ]]; then
-        put $((r+1)) "$c" "$C_DIM" "No AMD GPU detected"
-        return 0
+    local r=$1 c=$2 w=$3 vram='?'
+    render_panel_header "$r" "$c" "$w" GPU
+    if [[ -z $GPU_DRM ]]; then put $((r+1)) "$c" "$C_DIM" 'No AMD GPU detected'; return; fi
+    if [[ -n $GPU_VRAM_USED && -n $GPU_VRAM_TOTAL ]]; then
+        printf -v vram '%d.%d/%d.%d GiB' "$((GPU_VRAM_USED/1024))" "$((GPU_VRAM_USED%1024*10/1024))" "$((GPU_VRAM_TOTAL/1024))" "$((GPU_VRAM_TOTAL%1024*10/1024))"
     fi
-    local tc vram_gb=""
-    tc=$(color_threshold "$GPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")
-    if (( GPU_VRAM_TOTAL > 0 )); then
-        vram_gb="$(printf '%d.%d/%d.%d GiB' $((GPU_VRAM_USED/1024)) $(( (GPU_VRAM_USED%1024)*10/1024 )) $((GPU_VRAM_TOTAL/1024)) $(( (GPU_VRAM_TOTAL%1024)*10/1024 )))"
-    fi
-    put $((r+1)) "$c" "$C_WHITE" "$(printf 'SCLK: %-5s MHz  Busy: %s%3d%%%s' "$GPU_SCLK" "$(color_threshold "$GPU_BUSY" 60 90)" "$GPU_BUSY" "$C_RESET")"
-    put $((r+2)) "$c" "$C_WHITE" "$(printf 'Temp: %s%3d°C%s     VRAM: %s' "$tc" "$GPU_TEMP" "$C_RESET" "$vram_gb")"
-    put $((r+3)) "$c" "$C_WHITE" "$(printf '%s: %3dW  DPM: %s%s%s' "$GPU_POWER_LABEL" "$GPU_POWER" "$(color_expect "$GPU_DPM" "$EXPECT_GPU_DPM")" "${GPU_DPM:-?}" "$C_RESET")"
-    return 0
+    put $((r+1)) "$c" "$C_WHITE" "SCLK: $(reading "$GPU_SCLK" ' MHz')  Busy: $(utilization "$GPU_BUSY")"
+    put $((r+2)) "$c" "$C_WHITE" "Temp: $(reading "$GPU_TEMP" "$degrees")  VRAM: $vram"
+    put $((r+3)) "$c" "$C_WHITE" "$GPU_POWER_LABEL: $(reading "$GPU_POWER" W)  DPM: $(expected "$GPU_DPM" "$EXPECT_GPU_DPM")"
 }
 
 render_network_panel() {
-    local r=$1 c=$2 w=$3 h=$4
-    render_panel_header "$r" "$c" "$w" "NETWORK"
-    put $((r+1)) "$c" "$C_WHITE" "$(printf 'IF: %-12s IP: %s' "${NET_IFACE:-none}" "${NET_IP:-?}")"
-    put $((r+2)) "$c" "$C_WHITE" "$(printf '↓ %-14s ↑ %s' "$(fmt_rate "$NET_RX_RATE")" "$(fmt_rate "$NET_TX_RATE")")"
-    if (( NET_WIFI == 1 )); then
-        local sig_color="$C_DIM"
-        [[ "$NET_WIFI_SIGNAL" =~ ^-?[0-9]+$ ]] && sig_color=$(color_threshold "${NET_WIFI_SIGNAL#-}" 60 75)
-        put $((r+3)) "$c" "$C_WHITE" "$(printf 'Signal: %s%s dBm%s  Band: %s GHz  Ch: %s' "$sig_color" "${NET_WIFI_SIGNAL:-?}" "$C_RESET" "${NET_WIFI_BAND:-?}" "${NET_WIFI_CHANNEL:-?}")"
-    elif [[ -n "$NET_IFACE" ]]; then
-        put $((r+3)) "$c" "$C_DIM" "Wired connection"
+    local r=$1 c=$2 w=$3
+    render_panel_header "$r" "$c" "$w" NETWORK
+    put $((r+1)) "$c" "$C_WHITE" "IF: ${NET_IFACE:-none}  IP: ${NET_IP:-?}"
+    put $((r+2)) "$c" "$C_WHITE" "RX $(fmt_rate "$NET_RX_RATE")  TX $(fmt_rate "$NET_TX_RATE")"
+    if (( NET_WIFI )); then
+        put $((r+3)) "$c" "$C_WHITE" "$NET_WIFI_SIGNAL_LABEL: $(wifi_signal)  $(reading "$NET_WIFI_BAND" ' GHz')  Ch: ${NET_WIFI_CHANNEL:-?}"
+    elif [[ -n $NET_IFACE ]]; then
+        put $((r+3)) "$c" "$C_DIM" 'Non-Wi-Fi interface'
     else
-        put $((r+3)) "$c" "$C_DIM" "No network interface"
+        put $((r+3)) "$c" "$C_DIM" 'No network interface'
     fi
-    return 0
 }
 
 render_storage_panel() {
     local r=$1 c=$2 w=$3 h=$4
-    render_panel_header "$r" "$c" "$w" "STORAGE"
-    local pct_color opt_color
-    pct_color=$(color_threshold "$STOR_ROOT_PCT" 75 90)
-    opt_color=$(color_count "$STOR_OPTS_OK" "${#EXPECT_FSTAB_OPTS[@]}")
-    put $((r+1)) "$c" "$C_WHITE" "$(printf '/: %s%3d%%%s  %d/%d GiB  %s' "$pct_color" "$STOR_ROOT_PCT" "$C_RESET" "$STOR_ROOT_USED" "$STOR_ROOT_TOTAL" "$STOR_FSTYPE")"
-    put $((r+2)) "$c" "$C_WHITE" "$(printf 'Mount opts: %s%d/%d%s  Sched: %s%s%s' "$opt_color" "$STOR_OPTS_OK" "${#EXPECT_FSTAB_OPTS[@]}" "$C_RESET" "$(color_expect "$STOR_SCHED" "$EXPECT_IO_SCHED")" "$STOR_SCHED" "$C_RESET")"
-    put $((r+3)) "$c" "$C_WHITE" "$(printf 'IO: R %3d MiB/s  W %3d MiB/s' "$STOR_IO_READ" "$STOR_IO_WRITE")"
-    if [[ -n "$STOR_OPTS_MISSING" ]] && (( h > 4 )); then
-        put $((r+4)) "$c" "$C_YELLOW" "$(printf 'Missing: %s' "$STOR_OPTS_MISSING")"
+    render_panel_header "$r" "$c" "$w" STORAGE
+    put $((r+1)) "$c" "$C_WHITE" "/: $(reading "$STOR_ROOT_PCT" '%' "$(color_threshold "$STOR_ROOT_PCT" 75 90)")  ${STOR_ROOT_USED:-?}/${STOR_ROOT_TOTAL:-?} GiB  ${STOR_FSTYPE:-?}"
+    put $((r+2)) "$c" "$C_WHITE" "Live opts: $(mount_tally)  Sched: $(scheduler_value)"
+    put $((r+3)) "$c" "$C_WHITE" "I/O R: $(reading "$STOR_IO_READ" ' MiB/s')  W: $(reading "$STOR_IO_WRITE" ' MiB/s')"
+    if (( h > 4 )); then
+        if [[ -n $STOR_FSTAB_ISSUES ]]; then put $((r+4)) "$c" "$C_YELLOW" "fstab: ${STOR_FSTAB_ISSUES%%$'\n'*}"
+        elif [[ -n $STOR_FSTAB_MISSING ]]; then put $((r+4)) "$c" "$C_YELLOW" "fstab missing: $STOR_FSTAB_MISSING"
+        elif [[ -n $STOR_OPTS_MISSING ]]; then put $((r+4)) "$c" "$C_YELLOW" "Live missing: $STOR_OPTS_MISSING"; fi
     fi
-    return 0
+}
+
+failed_count() {
+    local color=$C_GREEN
+    [[ -n $SYS_FAILED_COUNT ]] && (( SYS_FAILED_COUNT > 0 )) && color=$C_RED
+    reading "$SYS_FAILED_COUNT" '' "$color"
 }
 
 render_systemd_panel() {
     local r=$1 c=$2 w=$3 h=$4
-    render_panel_header "$r" "$c" "$w" "SYSTEMD"
-    if (( SYS_PRESENT == 0 )); then
-        put $((r+1)) "$c" "$C_DIM" "systemctl not available"
-        return 0
+    render_panel_header "$r" "$c" "$w" SYSTEMD
+    if (( ! SYS_PRESENT )); then put $((r+1)) "$c" "$C_DIM" 'Systemd manager unavailable'; return; fi
+    put $((r+1)) "$c" "$C_WHITE" "Failed: $(failed_count)  Boot: ${SYS_BOOT_TIME:-?}"
+    put $((r+2)) "$c" "$C_WHITE" "Services: $(tally "$SYS_SVC_OK" "$SYS_SVC_TOTAL" "$SYS_SVC_UNKNOWN")  Masks: $(tally "$SYS_MASK_OK" "$SYS_MASK_TOTAL" "$SYS_MASK_UNKNOWN")"
+    put $((r+3)) "$c" "$C_WHITE" "Timers: ${SYS_TIMER_COUNT:-?}  Unverified: $((SYS_SVC_UNKNOWN + SYS_MASK_UNKNOWN))"
+    if [[ -n $SYS_FAILED_UNITS ]] && (( h > 4 )); then
+        terminal_literal "${SYS_FAILED_UNITS%%$'\n'*}"
+        put $((r+4)) "$c" "$C_RED" "Failed: $TERM_LITERAL"
     fi
-    local fail_color="$C_GREEN"
-    (( SYS_FAILED_COUNT > 0 )) && fail_color="$C_RED"
-    put $((r+1)) "$c" "$C_WHITE" "$(printf 'Failed: %s%d%s       Boot: %s' "$fail_color" "$SYS_FAILED_COUNT" "$C_RESET" "${SYS_BOOT_TIME:-?}")"
-    put $((r+2)) "$c" "$C_WHITE" "$(printf 'Profile: %s%d/%d%s active  %s%d/%d%s masked' \
-        "$(color_count "$SYS_SVC_OK" "${#EXPECT_SERVICES[@]}")" "$SYS_SVC_OK" "${#EXPECT_SERVICES[@]}" "$C_RESET" \
-        "$(color_count "$SYS_MASK_OK" "${#EXPECT_MASK[@]}")" "$SYS_MASK_OK" "${#EXPECT_MASK[@]}" "$C_RESET")"
-    put $((r+3)) "$c" "$C_WHITE" "$(printf 'Timers: %d active' "$SYS_TIMER_COUNT")"
-    if (( SYS_FAILED_COUNT > 0 && h > 4 )); then
-        local unit row_off=4
-        while IFS= read -r unit; do
-            [[ -n "$unit" ]] || continue
-            (( row_off >= h )) && break
-            put $((r + row_off)) "$c" "$C_RED" "  ! ${unit:0:$((w-4))}"
-            row_off=$((row_off + 1))
-        done <<< "$SYS_FAILED_UNITS"
-    fi
-    return 0
 }
-
-# Yellow inside 10% of the BIOS ceiling (the cap is doing its job), red 5 W over it
-color_ppt() { color_threshold "$1" $((BIOS_PPT_CEILING * 9 / 10)) $((BIOS_PPT_CEILING + 5)); }
 
 render_thermal_panel() {
     local r=$1 c=$2 w=$3 h=$4
-    render_panel_header "$r" "$c" "$w" "THERMAL"
-    local tc gc line
-    tc=$(color_threshold "$CPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")
-    gc=$(color_threshold "$GPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")
-    put $((r+1)) "$c" "$C_WHITE" "$(printf 'Tctl: %s%3d°C%s   GPU: %s%3d°C%s' "$tc" "$CPU_TEMP" "$C_RESET" "$gc" "$GPU_TEMP" "$C_RESET")"
-    line=$(printf '%s: %s%3dW%s/%dW' "$GPU_POWER_LABEL" "$(color_ppt "$GPU_POWER")" "$GPU_POWER" "$C_RESET" "$BIOS_PPT_CEILING")
-    [[ -n "$THERM_TDP" ]] && line+=$(printf '  Cap: %dW' "$THERM_TDP")
-    put $((r+2)) "$c" "$C_WHITE" "$line"
-    if (( ${#CPU_TEMPS[@]} > 1 )); then
-        put $((r+3)) "$c" "$C_WHITE" "$(k10temp_extra)"
-    else
-        put $((r+3)) "$c" "$C_DIM" "$(printf 'BIOS: TjMax %d°C  ceiling %dW' "$BIOS_TJMAX" "$BIOS_PPT_CEILING")"
-    fi
-    if [[ -n "$THERM_FAN" ]] && (( h > 4 )); then
-        put $((r+4)) "$c" "$C_WHITE" "$(printf 'Fan: %d RPM' "$THERM_FAN")"
-    fi
-    return 0
+    render_panel_header "$r" "$c" "$w" THERMAL
+    put $((r+1)) "$c" "$C_WHITE" "Tctl: $(cpu_temperature "$CPU_TEMP")  GPU: $(reading "$GPU_TEMP" "$degrees")"
+    local power extra='' i
+    power="$GPU_POWER_LABEL: $(socket_power)"
+    if [[ -n $THERM_TDP ]]; then power+="  Cap: ${THERM_TDP}W"; fi
+    put $((r+2)) "$c" "$C_WHITE" "$power"
+    for i in "${!CPU_TEMPS[@]}"; do
+        [[ ${CPU_TEMP_LABELS[i]} == Tctl ]] && continue
+        terminal_literal "${CPU_TEMP_LABELS[i]}"
+        extra+="${extra:+  }$TERM_LITERAL: $(reading "${CPU_TEMPS[i]}" "$degrees")"
+    done
+    if [[ -n $extra ]]; then put $((r+3)) "$c" "$C_WHITE" "$extra"
+    else put $((r+3)) "$c" "$C_DIM" "Profile TjMax: ${BIOS_TJMAX}${degrees}"; fi
+    if [[ -n $THERM_FAN ]] && (( h > 4 )); then put $((r+4)) "$c" "$C_WHITE" "Fan: $THERM_FAN RPM"; fi
 }
 
 # ── EXPANDED PANELS ──
+# Expanded panels emit logical rows. put maps their scrollable body into the viewport.
+detail_row() {
+    put "$row" 2 "$1" "$2"
+    row=$((row + 1))
+}
+
+detail_literal() {
+    terminal_literal "${1:0:COLS}"
+    detail_row "$2" "  $TERM_LITERAL"
+}
+
 render_cpu_expanded() {
-    local r=$1 w=$2 max_h=$3
-    render_panel_header "$r" 2 "$((w-2))" "CPU — Detailed"
-    local row=$((r+1)) id
-    put "$row" 2 "$C_WHITE" "$(printf 'Average:  %d MHz   Boost: %s%s%s   CPUs: %d' "$CPU_FREQ_AVG" "$(color_expect "$CPU_BOOST" "$EXPECT_CPU_BOOST")" "$CPU_BOOST" "$C_RESET" "$CPU_CORES")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Driver:   %s%-16s%s expected %s' "$(color_expect "$CPU_DRIVER" "$EXPECT_SCALING_DRIVER")" "$CPU_DRIVER" "$C_RESET" "$EXPECT_SCALING_DRIVER")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Governor: %s%-16s%s expected %s' "$(color_expect "$CPU_GOVERNOR" "$EXPECT_GOVERNOR")" "$CPU_GOVERNOR" "$C_RESET" "$EXPECT_GOVERNOR")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'EPP:      %s%-16s%s expected %s' "$(color_expect "$CPU_EPP" "$EXPECT_EPP")" "$CPU_EPP" "$C_RESET" "$EXPECT_EPP")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Tctl:     %s%d°C%s (TjMax %d)' "$(color_threshold "$CPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")" "$CPU_TEMP" "$C_RESET" "$BIOS_TJMAX")"; row=$((row+1))
-    if (( ${#CPU_TEMPS[@]} > 1 )); then
-        put "$row" 2 "$C_WHITE" "k10temp:  $(k10temp_extra)"; row=$((row+1))
-    fi
-    if (( DETAIL_LEVEL == 1 )); then
-        row=$((row+1))
-        put "$row" 2 "$C_BOLD" "$(printf '%-6s %8s %6s' 'Core' 'Freq' 'Load')"; row=$((row+1))
+    local id i
+    detail_row "$C_WHITE" "Average: $(reading "$CPU_FREQ_AVG" ' MHz')  Load: $(utilization "$load_avg")  CPUs: ${CPU_CORES:-?}"
+    detail_row "$C_WHITE" "Boost:    $(expected "$CPU_BOOST" "$EXPECT_CPU_BOOST") (expected $EXPECT_CPU_BOOST)"
+    detail_row "$C_WHITE" "Driver:   $(expected "$CPU_DRIVER" "$EXPECT_SCALING_DRIVER") (expected $EXPECT_SCALING_DRIVER)"
+    detail_row "$C_WHITE" "Governor: $(expected "$CPU_GOVERNOR" "$EXPECT_GOVERNOR") (expected $EXPECT_GOVERNOR)"
+    detail_row "$C_WHITE" "EPP:      $(expected "$CPU_EPP" "$EXPECT_EPP") (expected $EXPECT_EPP)"
+    detail_row "$C_WHITE" "Tctl:     $(cpu_temperature "$CPU_TEMP") (profile TjMax ${BIOS_TJMAX}${degrees})"
+    for i in "${!CPU_TEMPS[@]}"; do
+        [[ ${CPU_TEMP_LABELS[i]} == Tctl ]] && continue
+        terminal_literal "${CPU_TEMP_LABELS[i]}"
+        detail_row "$C_WHITE" "$TERM_LITERAL: $(reading "${CPU_TEMPS[i]}" "$degrees")"
+    done
+    if (( DETAIL_LEVEL )); then
+        detail_row "$C_BOLD" 'Logical CPU    MHz    Load'
+        local line
         for id in "${CPU_IDS[@]}"; do
-            (( row < max_h - 2 )) || break
-            put "$row" 2 "$C_WHITE" "$(printf 'cpu%-3d %5d MHz %s%4d%%%s' "$id" "${CPU_FREQS[$id]:-0}" "$(color_threshold "${CPU_LOAD[$id]:-0}" 60 90)" "${CPU_LOAD[$id]:-0}" "$C_RESET")"
+            # Skip formatting off-screen cores but retain their rows for navigation.
+            if (( row > 3 + PANEL_SCROLL && row - PANEL_SCROLL <= ROWS - 2 )); then
+                printf -v line 'cpu%-7s %7s    %s' "$id" "${CPU_FREQS[id]:-?}" "$(utilization "${CPU_LOAD[id]:-}")"
+                put "$row" 2 "$C_WHITE" "$line"
+            fi
+            last_row=$row
             row=$((row+1))
         done
     else
-        row=$((row+1))
-        put "$row" 2 "$C_DIM" "Press d for the per-core table."
+        detail_row "$C_DIM" 'Press d for per-CPU samples.'
     fi
-    return 0
 }
 
 render_gpu_expanded() {
-    local r=$1 w=$2 max_h=$3
-    render_panel_header "$r" 2 "$((w-2))" "GPU — Detailed"
-    local row=$((r+1))
-    if [[ -z "$GPU_DRM" ]]; then
-        put "$row" 2 "$C_DIM" "No AMD GPU detected"
-        return 0
+    if [[ -z $GPU_DRM ]]; then detail_row "$C_DIM" 'No AMD GPU detected'; return; fi
+    detail_row "$C_WHITE" "Shader clock: $(reading "$GPU_SCLK" ' MHz')"
+    detail_row "$C_WHITE" "Memory clock: $(reading "$GPU_MCLK" ' MHz')"
+    detail_row "$C_WHITE" "GPU busy:     $(utilization "$GPU_BUSY")"
+    detail_row "$C_WHITE" "GPU $GPU_TEMP_LABEL: $(reading "$GPU_TEMP" "$degrees")"
+    local vram_pct='' f line
+    if [[ -n $GPU_VRAM_USED && -n $GPU_VRAM_TOTAL ]] && (( GPU_VRAM_TOTAL > 0 )); then
+        vram_pct=" ($((GPU_VRAM_USED * 100 / GPU_VRAM_TOTAL))%)"
     fi
-    put "$row" 2 "$C_WHITE" "$(printf 'Shader Clock:  %s MHz' "$GPU_SCLK")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Memory Clock:  %s MHz' "$GPU_MCLK")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'GPU Busy:      %s%d%%%s' "$(color_threshold "$GPU_BUSY" 60 90)" "$GPU_BUSY" "$C_RESET")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Temperature:   %s%d°C%s' "$(color_threshold "$GPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")" "$GPU_TEMP" "$C_RESET")"; row=$((row+1))
-    local vram_pct=0
-    (( GPU_VRAM_TOTAL > 0 )) && vram_pct=$(( GPU_VRAM_USED * 100 / GPU_VRAM_TOTAL ))
-    put "$row" 2 "$C_WHITE" "$(printf 'VRAM:          %d / %d MiB (%d%%)' "$GPU_VRAM_USED" "$GPU_VRAM_TOTAL" "$vram_pct")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf '%-15s%d W' "$GPU_POWER_LABEL draw:" "$GPU_POWER")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'DPM Level:     %s%s%s (expected %s)' "$(color_expect "$GPU_DPM" "$EXPECT_GPU_DPM")" "${GPU_DPM:-unknown}" "$C_RESET" "$EXPECT_GPU_DPM")"; row=$((row+1))
-    if (( DETAIL_LEVEL == 1 )); then
-        row=$((row+1))
-        put "$row" 2 "$C_BOLD" "DPM Tables"; row=$((row+1))
-        local f line
+    detail_row "$C_WHITE" "VRAM: ${GPU_VRAM_USED:-?} / ${GPU_VRAM_TOTAL:-?} MiB$vram_pct"
+    detail_row "$C_WHITE" "$GPU_POWER_LABEL draw: $(reading "$GPU_POWER" ' W')"
+    detail_row "$C_WHITE" "DPM level: $(expected "$GPU_DPM" "$EXPECT_GPU_DPM") (expected $EXPECT_GPU_DPM)"
+    if (( DETAIL_LEVEL )); then
         for f in pp_dpm_sclk pp_dpm_mclk; do
             [[ -r "$GPU_DRM/$f" ]] || continue
-            put "$row" 2 "$C_DIM" "$f"; row=$((row+1))
-            {
-                while IFS= read -r line; do
-                    (( row >= max_h - 2 )) && break
-                    put "$row" 4 "$C_WHITE" "${line:0:$((w-6))}"
-                    row=$((row+1))
-                done < "$GPU_DRM/$f"
-            } 2>/dev/null   # EBUSY during a GPU reset, as in dpm_active
+            detail_row "$C_BOLD" "$f"
+            { while IFS= read -r line; do detail_literal "$line" "$C_WHITE"; done < "$GPU_DRM/$f"; } 2>/dev/null || true
         done
     fi
-    return 0
 }
 
 render_network_expanded() {
-    local r=$1 w=$2 max_h=$3
-    render_panel_header "$r" 2 "$((w-2))" "NETWORK — Detailed"
-    local row=$((r+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Interface:  %s' "${NET_IFACE:-none}")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'IP Address: %s' "${NET_IP:-?}")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'RX Rate:    %s' "$(fmt_rate "$NET_RX_RATE")")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'TX Rate:    %s' "$(fmt_rate "$NET_TX_RATE")")"; row=$((row+1))
-    if (( NET_WIFI == 1 )); then
-        row=$((row+1))
-        put "$row" 2 "$C_BOLD" "Wi-Fi"; row=$((row+1))
-        put "$row" 2 "$C_WHITE" "$(printf 'Signal:     %s dBm' "${NET_WIFI_SIGNAL:-?}")"; row=$((row+1))
-        put "$row" 2 "$C_WHITE" "$(printf 'Band:       %s GHz' "${NET_WIFI_BAND:-?}")"; row=$((row+1))
-        put "$row" 2 "$C_WHITE" "$(printf 'Channel:    %s' "${NET_WIFI_CHANNEL:-?}")"; row=$((row+1))
-        put "$row" 2 "$C_WHITE" "$(printf 'Power save: %s%s%s (NM_WIFI_POWERSAVE %s = %s)' "$(color_expect "${NET_POWERSAVE:-?}" "$EXPECT_WIFI_PS_STATE")" "${NET_POWERSAVE:-?}" "$C_RESET" "$EXPECT_WIFI_POWERSAVE" "$EXPECT_WIFI_PS_STATE")"; row=$((row+1))
+    detail_row "$C_WHITE" "Interface:  ${NET_IFACE:-none}"
+    detail_row "$C_WHITE" "IPv4:       ${NET_IP:-?}"
+    detail_row "$C_WHITE" "RX rate:    $(fmt_rate "$NET_RX_RATE")"
+    detail_row "$C_WHITE" "TX rate:    $(fmt_rate "$NET_TX_RATE")"
+    if (( NET_WIFI )); then
+        detail_row "$C_BOLD" 'Wi-Fi'
+        detail_row "$C_WHITE" "$NET_WIFI_SIGNAL_LABEL: $(wifi_signal)"
+        detail_row "$C_WHITE" "Band:       $(reading "$NET_WIFI_BAND" ' GHz')"
+        detail_row "$C_WHITE" "First reported channel: ${NET_WIFI_CHANNEL:-?}"
+        detail_row "$C_WHITE" "Power save: $(expected "$NET_POWERSAVE" "$EXPECT_WIFI_PS_STATE") (NetworkManager $EXPECT_WIFI_POWERSAVE = $EXPECT_WIFI_PS_STATE)"
     fi
-    if (( DETAIL_LEVEL == 1 )); then
-        row=$((row+1))
-        put "$row" 2 "$C_BOLD" "$(printf '%-15s %14s %14s %6s' 'Interface' 'RX bytes' 'TX bytes' 'State')"; row=$((row+1))
-        local iface name state rx_b tx_b
+    if (( DETAIL_LEVEL )); then
+        detail_row "$C_BOLD" 'Interface            RX bytes        TX bytes  State'
+        local iface name line rx tx state
         for iface in /sys/class/net/*; do
-            (( row >= max_h - 2 )) && break
-            name="${iface##*/}"
-            [[ "$name" == "lo" ]] && continue
+            [[ -d $iface && ${iface##*/} != lo ]] || continue
+            terminal_literal "${iface##*/}"; name=$TERM_LITERAL
+            rx=$(read_sysfs "$iface/statistics/rx_bytes" '?')
+            tx=$(read_sysfs "$iface/statistics/tx_bytes" '?')
             state=$(read_sysfs "$iface/operstate" '?')
-            rx_b=$(read_sysfs "$iface/statistics/rx_bytes" 0)
-            tx_b=$(read_sysfs "$iface/statistics/tx_bytes" 0)
-            put "$row" 2 "$C_WHITE" "$(printf '%-15s %14d %14d %6s' "$name" "$rx_b" "$tx_b" "$state")"
-            row=$((row+1))
+            printf -v line '%-15s %14s %15s  %s' "$name" "$rx" "$tx" "$state"
+            detail_literal "$line" "$C_WHITE"
         done
     fi
-    return 0
 }
 
 render_storage_expanded() {
-    local r=$1 w=$2 max_h=$3
-    render_panel_header "$r" 2 "$((w-2))" "STORAGE — Detailed"
-    local row=$((r+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Root:       %d / %d GiB (%s%d%%%s)' "$STOR_ROOT_USED" "$STOR_ROOT_TOTAL" "$(color_threshold "$STOR_ROOT_PCT" 75 90)" "$STOR_ROOT_PCT" "$C_RESET")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Filesystem: %s' "$STOR_FSTYPE")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Device:     %s' "${STOR_DISK:-?}")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Scheduler:  %s%s%s (expected %s)' "$(color_expect "$STOR_SCHED" "$EXPECT_IO_SCHED")" "$STOR_SCHED" "$C_RESET" "$EXPECT_IO_SCHED")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Mount opts: %s%d/%d%s of %s' "$(color_count "$STOR_OPTS_OK" "${#EXPECT_FSTAB_OPTS[@]}")" "$STOR_OPTS_OK" "${#EXPECT_FSTAB_OPTS[@]}" "$C_RESET" "${EXPECT_FSTAB_OPTS[*]}")"; row=$((row+1))
-    if [[ -n "$STOR_OPTS_MISSING" ]]; then
-        put "$row" 2 "$C_YELLOW" "$(printf 'Missing:    %s — reboot after ry-install (it rewrites fstab, not the live mount)' "$STOR_OPTS_MISSING")"
-        row=$((row+1))
+    detail_row "$C_WHITE" "Root:       ${STOR_ROOT_USED:-?}/${STOR_ROOT_TOTAL:-?} GiB ($(reading "$STOR_ROOT_PCT" '%' "$(color_threshold "$STOR_ROOT_PCT" 75 90)"))"
+    detail_row "$C_WHITE" "Filesystem: ${STOR_FSTYPE:-?}"
+    detail_row "$C_WHITE" "Device:     ${STOR_DISK:-?}"
+    local expected_sched='' line
+    [[ $STOR_DISK == nvme* ]] && expected_sched=" (expected $EXPECT_IO_SCHED)"
+    detail_row "$C_WHITE" "Scheduler:  $(scheduler_value)$expected_sched"
+    detail_row "$C_WHITE" "Configured ext4 options active: $(mount_tally)"
+    if [[ -n $STOR_FSTAB_ISSUES ]]; then
+        while IFS= read -r line; do detail_row "$C_YELLOW" "fstab: $line"; done <<< "$STOR_FSTAB_ISSUES"
     fi
-    put "$row" 2 "$C_WHITE" "$(printf 'IO Read:    %d MiB/s' "$STOR_IO_READ")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'IO Write:   %d MiB/s' "$STOR_IO_WRITE")"; row=$((row+1))
-    if (( DETAIL_LEVEL == 1 )); then
-        row=$((row+1))
-        put "$row" 2 "$C_BOLD" "Mounted Filesystems"; row=$((row+1))
-        local line
-        while IFS= read -r line; do
-            (( row >= max_h - 2 )) && break
-            put "$row" 4 "$C_WHITE" "${line:0:$((w-6))}"
-            row=$((row+1))
-        done < <(findmnt -rno TARGET,FSTYPE,OPTIONS -t ext4,vfat 2>/dev/null || true)
+    if [[ -n $STOR_FSTAB_MISSING ]]; then detail_row "$C_YELLOW" "Missing from fstab: $STOR_FSTAB_MISSING"; fi
+    if [[ -n $STOR_OPTS_MISSING ]]; then detail_row "$C_YELLOW" "Configured but absent live: $STOR_OPTS_MISSING"; fi
+    detail_row "$C_WHITE" "Disk reads:  $(reading "$STOR_IO_READ" ' MiB/s')"
+    detail_row "$C_WHITE" "Disk writes: $(reading "$STOR_IO_WRITE" ' MiB/s')"
+    if (( DETAIL_LEVEL )); then
+        detail_row "$C_BOLD" 'Mounted ext4 / vfat filesystems'
+        while IFS= read -r line; do detail_literal "$line" "$C_WHITE"; done < <(findmnt -rno TARGET,FSTYPE,OPTIONS -t ext4,vfat 2>/dev/null)
     fi
-    return 0
 }
 
-# One unit per row up to limit; the stop row returns in RENDER_ROW, as put writes escapes to stdout
 render_unit_list() {
-    local row=$1 w=$2 limit=$3 color=$4 units=$5 unit
-    if [[ -n "$units" ]]; then
-        while IFS= read -r unit; do
-            [[ -n "$unit" ]] || continue
-            (( row >= limit )) && break
-            put "$row" 4 "$color" "${unit:0:$((w-6))}"
-            row=$((row+1))
-        done <<< "$units"
-    fi
-    RENDER_ROW=$row
-    return 0
+    local unit color
+    while IFS= read -r unit; do
+        [[ -n $unit ]] || continue
+        color=$2
+        if [[ $2 == "$C_RED" && $unit == *' (n/a:'* ]]; then color=$C_DIM; fi
+        if [[ $2 == "$C_RED" && $unit == *' (unverified:'* ]]; then color=$C_YELLOW; fi
+        detail_literal "$unit" "$color"
+    done <<< "$1"
 }
 
 render_systemd_expanded() {
-    local r=$1 w=$2 max_h=$3
-    render_panel_header "$r" 2 "$((w-2))" "SYSTEMD — Detailed"
-    local row=$((r+1))
-    if (( SYS_PRESENT == 0 )); then
-        put "$row" 2 "$C_DIM" "systemctl not available — the profile tally needs it"
-        return 0
+    if (( ! SYS_PRESENT )); then detail_row "$C_DIM" 'Systemd manager unavailable'; return; fi
+    detail_row "$C_WHITE" "Failed units:  $(failed_count)"
+    detail_row "$C_WHITE" "Boot time:     ${SYS_BOOT_TIME:-?}"
+    detail_row "$C_WHITE" "Active timers: ${SYS_TIMER_COUNT:-?}"
+    detail_row "$C_BOLD" "Profile units (ry-install $PROFILE_VERSION)"
+    detail_row "$C_WHITE" "Services confirmed: $(tally "$SYS_SVC_OK" "$SYS_SVC_TOTAL" "$SYS_SVC_UNKNOWN")   Unverified: $SYS_SVC_UNKNOWN"
+    render_unit_list "$SYS_SVC_BAD" "$C_RED"
+    detail_row "$C_WHITE" "Masks confirmed:    $(tally "$SYS_MASK_OK" "$SYS_MASK_TOTAL" "$SYS_MASK_UNKNOWN")   Unverified: $SYS_MASK_UNKNOWN"
+    render_unit_list "$SYS_MASK_BAD" "$C_RED"
+    if [[ -n $SYS_FAILED_UNITS ]]; then
+        detail_row "$C_RED" 'Failed units'
+        render_unit_list "$SYS_FAILED_UNITS" "$C_RED"
     fi
-    local fail_color="$C_GREEN"
-    (( SYS_FAILED_COUNT > 0 )) && fail_color="$C_RED"
-    put "$row" 2 "$C_WHITE" "$(printf 'Failed Units:  %s%d%s' "$fail_color" "$SYS_FAILED_COUNT" "$C_RESET")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Boot Time:     %s' "${SYS_BOOT_TIME:-?}")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Active Timers: %d' "$SYS_TIMER_COUNT")"; row=$((row+1))
-    row=$((row+1))
-    put "$row" 2 "$C_BOLD" "$(printf 'Profile Units (ry-install %s)' "$PROFILE_VERSION")"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf 'Enabled: %s%d/%d active%s' "$(color_count "$SYS_SVC_OK" "${#EXPECT_SERVICES[@]}")" "$SYS_SVC_OK" "${#EXPECT_SERVICES[@]}" "$C_RESET")"; row=$((row+1))
-    render_unit_list "$row" "$w" $((max_h - 4)) "$C_YELLOW" "$SYS_SVC_BAD"; row=$RENDER_ROW
-    put "$row" 2 "$C_WHITE" "$(printf 'Masked:  %s%d/%d masked%s' "$(color_count "$SYS_MASK_OK" "${#EXPECT_MASK[@]}")" "$SYS_MASK_OK" "${#EXPECT_MASK[@]}" "$C_RESET")"; row=$((row+1))
-    render_unit_list "$row" "$w" $((max_h - 3)) "$C_YELLOW" "$SYS_MASK_BAD"; row=$RENDER_ROW
-    if (( SYS_FAILED_COUNT > 0 )); then
-        row=$((row+1))
-        put "$row" 2 "${C_BOLD}${C_RED}" "Failed"; row=$((row+1))
-        render_unit_list "$row" "$w" $((max_h - 2)) "$C_RED" "$SYS_FAILED_UNITS"; row=$RENDER_ROW
+    if (( DETAIL_LEVEL )) && [[ -n $SYS_JOURNAL_ERRORS ]]; then
+        detail_row "$C_YELLOW" 'Visible journal errors (current boot, last 5 minutes)'
+        render_unit_list "$SYS_JOURNAL_ERRORS" "$C_WHITE"
     fi
-    if (( DETAIL_LEVEL == 1 )) && [[ -n "$SYS_JOURNAL_ERRORS" ]]; then
-        row=$((row+1))
-        put "$row" 2 "${C_BOLD}${C_YELLOW}" "Recent Errors (5 min)"; row=$((row+1))
-        render_unit_list "$row" "$w" $((max_h - 2)) "$C_YELLOW" "$SYS_JOURNAL_ERRORS"; row=$RENDER_ROW
-    fi
-    return 0
 }
 
 render_thermal_expanded() {
-    local r=$1 w=$2 max_h=$3
-    render_panel_header "$r" 2 "$((w-2))" "THERMAL — Detailed"
-    local row=$((r+1)) i node
-    put "$row" 2 "$C_BOLD" "Temperatures"; row=$((row+1))
-    for ((i = 0; i < ${#CPU_TEMPS[@]}; i++)); do
-        put "$row" 2 "$C_WHITE" "$(printf '%-16s%s%3d°C%s' "${CPU_TEMP_LABELS[$i]} (k10temp):" "$(color_threshold "${CPU_TEMPS[$i]}" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")" "${CPU_TEMPS[$i]}" "$C_RESET")"; row=$((row+1))
+    local i node label value
+    detail_row "$C_BOLD" Temperatures
+    if (( ${#CPU_TEMPS[@]} == 0 )); then detail_row "$C_DIM" 'k10temp: unavailable'; fi
+    for i in "${!CPU_TEMPS[@]}"; do
+        terminal_literal "${CPU_TEMP_LABELS[i]}"
+        if [[ $TERM_LITERAL == Tctl ]]; then value=$(cpu_temperature "${CPU_TEMPS[i]}")
+        else value=$(reading "${CPU_TEMPS[i]}" "$degrees"); fi
+        detail_row "$C_WHITE" "$TERM_LITERAL (k10temp): $value"
     done
-    if [[ -n "$GPU_DRM" ]]; then
-        put "$row" 2 "$C_WHITE" "$(printf '%-16s%s%3d°C%s' "GPU $GPU_TEMP_LABEL:" "$(color_threshold "$GPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")" "$GPU_TEMP" "$C_RESET")"; row=$((row+1))
-    fi
-    put "$row" 2 "$C_DIM" "$(printf '%-16s%3d°C' 'BIOS TjMax:' "$BIOS_TJMAX")"; row=$((row+1))
-    row=$((row+1))
-    put "$row" 2 "$C_BOLD" "Power"; row=$((row+1))
-    put "$row" 2 "$C_WHITE" "$(printf '%-16s%s%3d W%s / %d W ceiling' "$GPU_POWER_LABEL draw:" "$(color_ppt "$GPU_POWER")" "$GPU_POWER" "$C_RESET" "$BIOS_PPT_CEILING")"; row=$((row+1))
-    if [[ -n "$THERM_TDP" ]]; then
-        put "$row" 2 "$C_WHITE" "$(printf '%-16s%3d W' "$GPU_POWER_LABEL cap:" "$THERM_TDP")"
-    else
-        put "$row" 2 "$C_DIM" "$(printf '%-16snot exported by amdgpu on this APU' "$GPU_POWER_LABEL cap:")"
-    fi
-    row=$((row+1))
-    put "$row" 2 "$C_DIM" "$(printf '%-16s%3d W flat SPL/fPPT/sPPT' 'BIOS ceiling:' "$BIOS_PPT_CEILING")"; row=$((row+1))
-    row=$((row+1))
-    put "$row" 2 "$C_BOLD" "Cooling"; row=$((row+1))
-    if [[ -n "$THERM_FAN" ]]; then
-        put "$row" 2 "$C_WHITE" "$(printf '%-16s%d RPM' 'Fan:' "$THERM_FAN")"
-    else
-        put "$row" 2 "$C_DIM" "$(printf '%-16sno amdgpu fan node on an APU' 'Fan:')"
-    fi
-    row=$((row+1))
-    if (( DETAIL_LEVEL == 1 )) && [[ -n "$HWMON_AMDGPU" ]]; then
-        row=$((row+1))
-        put "$row" 2 "$C_BOLD" "amdgpu hwmon voltages"; row=$((row+1))
-        for node in "$HWMON_AMDGPU"/in[0-9]_input; do
-            (( row >= max_h - 2 )) && break
-            [[ -r "$node" ]] || continue
-            put "$row" 4 "$C_WHITE" "$(printf '%-12s%s mV' "$(read_sysfs "${node%_input}_label" "${node##*/}"):" "$(read_sysfs "$node" '?')")"
-            row=$((row+1))
+    detail_row "$C_WHITE" "GPU $GPU_TEMP_LABEL: $(reading "$GPU_TEMP" "$degrees")"
+    detail_row "$C_DIM" "Profile TjMax: ${BIOS_TJMAX}${degrees}"
+    detail_row "$C_BOLD" Power
+    detail_row "$C_WHITE" "$GPU_POWER_LABEL draw: $(socket_power)"
+    detail_row "$C_WHITE" "Reported cap: $(reading "$THERM_TDP" ' W')"
+    detail_row "$C_DIM" "GTR9 profile: ${BIOS_PPT_CEILING} W flat SPL/fPPT/sPPT"
+    detail_row "$C_BOLD" Cooling
+    detail_row "$C_WHITE" "Fan: $(reading "$THERM_FAN" ' RPM')"
+    if (( DETAIL_LEVEL )) && [[ -n $HWMON_AMDGPU ]]; then
+        for node in "$HWMON_AMDGPU"/in[0-9]*_input; do
+            [[ -r $node ]] || continue
+            label=$(read_sysfs "${node%_input}_label" "${node##*/}")
+            value=$(read_sysfs "$node" '?')
+            detail_literal "$label: $value mV" "$C_WHITE"
         done
     fi
-    return 0
 }
 
 # ── CHROME ──
-# Narrowing drops the clock, then the title, then clips the panel strip; REC keeps its cells
 render_header() {
-    local now i panels=("OVR" "CPU" "GPU" "NET" "DISK" "SYS" "THERM")
-    now=$(date +%H:%M:%S)
-    local title="${C_BOLD}${C_BG_BLUE}${C_WHITE} ry-dashboard v${VERSION}"
-    local title_w=$(( 15 + ${#VERSION} ))   # visible width of the title run
-    local strip="${C_BOLD}${C_BG_BLUE}${C_WHITE}" strip_w=0
-    for ((i = 0; i < ${#panels[@]}; i++)); do
-        strip_w=$(( strip_w + ${#panels[$i]} + 3 ))   # both arms print 3 + label
-        if (( i == FOCUSED_PANEL )); then
-            strip+=" ${C_BOLD}[${panels[$i]}]${C_RESET}${C_BG_BLUE}${C_WHITE}"
-        else
-            strip+="  ${panels[$i]} "
-        fi
+    local i label strip='' used=0 clock title=" ry-dashboard v$VERSION " rec='' rec_w=0 gap
+    local names=(OVR CPU GPU NET DISK SYS THERM)
+    for i in "${!names[@]}"; do
+        label=" ${names[i]} "
+        if (( i == FOCUSED_PANEL )); then label="[${names[i]}]"; fi
+        strip+=$label
     done
-    local right=" $now " rec="" rec_w=0   # the lead space keeps a focused [THERM] off the clock
-    if (( LOG_ENABLED == 1 )); then rec=" ${C_RED}●REC${C_RESET}"; rec_w=5; fi
-    local avail=$((COLS - rec_w)) used=$((title_w + strip_w))
-    # Paint the bar before the text: an erase after a full-width line clears its last cell
-    goto 1 1
-    printf '%s\e[K' "$C_BG_BLUE"
-    goto 1 1
-    if (( used + ${#right} <= avail )); then
-        printf '%s%s%*s%s' "$title" "$strip" $((avail - used - ${#right})) "" "$right"
-    elif (( used <= avail )); then
-        printf '%s%s%*s' "$title" "$strip" $((avail - used)) ""
-    elif (( strip_w <= avail )); then
-        printf '%s%*s' "$strip" $((avail - strip_w)) ""
-    else
-        clip_visible "$strip" "$avail"
-        printf '%s' "$CLIPPED"
-    fi
-    printf '%s%s' "$C_RESET" "$rec"
-    return 0
+    if (( LOG_ENABLED )); then rec=" ${C_RED}REC${C_RESET}"; rec_w=4; fi
+    local avail=$((COLS - rec_w))
+    clock=$(date +%H:%M:%S) || clock=''
+    if (( ${#title} + ${#strip} > avail )); then title=''; fi
+    used=$((${#title} + ${#strip}))
+    if (( used + ${#clock} + 2 > avail )); then clock=''; else clock=" $clock "; fi
+    printf -v gap '%*s' "$((avail - used - ${#clock}))" ''
+    frame+=$'\e[1;1H'${C_BG_BLUE}${C_WHITE}${C_BOLD}${title}${strip}${gap}${clock}${C_RESET}${rec}
 }
 
-# The frame starts cleared, so no erase follows the text: one would clear a full line's last cell
 render_footer() {
-    local text color="$C_DIM"
-    if [[ -n "$FOOTER_NOTE" ]]; then
-        text=" $FOOTER_NOTE"
-        color="$C_YELLOW"
+    local text color=$C_DIM
+    if [[ -n $FOOTER_NOTE ]]; then
+        terminal_literal "$FOOTER_NOTE"
+        text=" $TERM_LITERAL"; color=$C_YELLOW
+    elif (( FOCUSED_PANEL > 0 )); then
+        text=' q quit  0 grid  d detail'
+        (( PANEL_SCROLL_MAX > 0 )) && text+="  j/k scroll $PANEL_SCROLL/$PANEL_SCROLL_MAX"
+        text+="  l log  r refresh  +/- ${INTERVAL}s"
     else
-        printf -v text ' 0-6:panel  d:detail(%d)  l:log  r:refresh  +/-:interval(%ds)  q:quit' "$DETAIL_LEVEL" "$INTERVAL"
+        text=" q quit  1-6 panels  l log  r refresh  +/- ${INTERVAL}s"
     fi
-    goto "$ROWS" 1
-    printf '%s%s%s' "$color" "${text:0:COLS}" "$C_RESET"
-    return 0
+    frame+=$'\e['${ROWS}';1H'${color}${text:0:COLS}${C_RESET}
 }
 
-# Segments join in priority order and stop at the first that would not fit COLS
 render_statusbar() {
-    local load_avg fail_ind
-    load_avg=$(cpu_load_avg)
-    if (( SYS_PRESENT == 0 )); then
-        fail_ind="${C_DIM}?${C_RESET}${C_BOLD}"
-    elif (( SYS_FAILED_COUNT > 0 )); then
-        fail_ind="${C_RED}${SYS_FAILED_COUNT}!${C_RESET}${C_BOLD}"
-    else
-        fail_ind="${C_GREEN}0${C_RESET}${C_BOLD}"
+    local system='?' profile='?' total met unknown
+    if (( SYS_PRESENT )); then
+        system=$(failed_count)
+        total=$((SYS_SVC_TOTAL + SYS_MASK_TOTAL))
+        met=$((SYS_SVC_OK + SYS_MASK_OK))
+        unknown=$((SYS_SVC_UNKNOWN + SYS_MASK_UNKNOWN))
+        profile=$(tally "$met" "$total" "$unknown")
+        (( unknown > 0 )) && profile+=" (${unknown}?)"
     fi
-    SB_OUT="$C_BOLD"
-    SB_USED=0
-    sb_add "$(printf ' CPU:%dMHz %s%d°C%s %s%d%%%s' \
-        "$CPU_FREQ_AVG" \
-        "$(color_threshold "$CPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")" "$CPU_TEMP" "${C_RESET}${C_BOLD}" \
-        "$(color_threshold "$load_avg" 60 90)" "$load_avg" "${C_RESET}${C_BOLD}")"
-    sb_add "$(printf '  GPU:%sMHz %s%d°C%s %s%d%%%s' \
-        "$GPU_SCLK" \
-        "$(color_threshold "$GPU_TEMP" $((BIOS_TJMAX - 20)) "$BIOS_TJMAX")" "$GPU_TEMP" "${C_RESET}${C_BOLD}" \
-        "$(color_threshold "$GPU_BUSY" 60 90)" "$GPU_BUSY" "${C_RESET}${C_BOLD}")"
-    sb_add "$(printf '  SYS:%s' "$fail_ind")"
-    if (( SYS_PRESENT == 1 )); then
-        sb_add "$(printf '  PRF:%s%d/%d%s' \
-            "$(color_count $((SYS_SVC_OK + SYS_MASK_OK)) $(( ${#EXPECT_SERVICES[@]} + ${#EXPECT_MASK[@]} )))" \
-            $((SYS_SVC_OK + SYS_MASK_OK)) $(( ${#EXPECT_SERVICES[@]} + ${#EXPECT_MASK[@]} )) "${C_RESET}${C_BOLD}")"
-    else
-        sb_add "$(printf '  PRF:%s?%s' "$C_DIM" "${C_RESET}${C_BOLD}")"
-    fi
-    sb_add "$(printf '  NET:↓%s ↑%s' "$(fmt_rate "$NET_RX_RATE")" "$(fmt_rate "$NET_TX_RATE")")"   # lowest priority: the widest field
-    goto $((ROWS - 1)) 1
-    printf '%s%s' "$SB_OUT" "$C_RESET"   # no erase: see render_footer
-    return 0
+    SB_OUT=''; SB_USED=0
+    sb_add " SYS:$system  PRF:$profile"
+    sb_add "  CPU:$(reading "$CPU_FREQ_AVG" MHz) $(cpu_temperature "$CPU_TEMP") $(utilization "$load_avg")"
+    sb_add "  GPU:$(reading "$GPU_SCLK" MHz) $(reading "$GPU_TEMP" "$degrees") $(utilization "$GPU_BUSY")"
+    sb_add "  RX:$(fmt_rate "$NET_RX_RATE") TX:$(fmt_rate "$NET_TX_RATE")"
+    frame+=$'\e['$((ROWS-1))';1H'${C_BOLD}${SB_OUT}${C_RESET}
 }
 
 render_overview() {
-    local content_start=3
-    local content_end=$((ROWS - 3))
-    local avail_h=$((content_end - content_start))
-    local half_w=$(( (COLS - 3) / 2 ))
-    local panel_h=$((avail_h / 3))
-    (( panel_h < 4 )) && panel_h=4
-    local left_col=2
-    local right_col=$((half_w + 3))
-    PUT_EDGE=$((left_col + half_w - 1))   # a left panel stops short of the right column
-    render_cpu_panel     "$content_start"                  "$left_col"  "$half_w" "$panel_h"
-    render_thermal_panel $((content_start + panel_h))      "$left_col"  "$half_w" "$panel_h"
-    render_storage_panel $((content_start + panel_h * 2))  "$left_col"  "$half_w" "$panel_h"
+    local start=3 panel_h=$(( (ROWS - 4) / 3 )) width=$(( (COLS - 3) / 2 )) right
+    right=$((width + 3))
+    PUT_EDGE=$((width + 1))
+    render_cpu_panel     "$start"             2 "$width" "$panel_h"
+    render_thermal_panel $((start+panel_h))   2 "$width" "$panel_h"
+    render_storage_panel $((start+2*panel_h)) 2 "$width" "$panel_h"
     PUT_EDGE=$COLS
-    render_gpu_panel     "$content_start"                  "$right_col" "$half_w" "$panel_h"
-    render_network_panel $((content_start + panel_h))      "$right_col" "$half_w" "$panel_h"
-    render_systemd_panel $((content_start + panel_h * 2))  "$right_col" "$half_w" "$panel_h"
-    PUT_EDGE=0
-    return 0
+    render_gpu_panel     "$start"             "$right" "$width" "$panel_h"
+    render_network_panel $((start+panel_h))   "$right" "$width" "$panel_h"
+    render_systemd_panel $((start+2*panel_h)) "$right" "$width" "$panel_h"
 }
 
 render_expanded() {
-    local content_start=3
-    local max_h=$((ROWS - 3))
+    local titles=('' CPU GPU NETWORK STORAGE SYSTEMD THERMAL)
+    local body=(unused render_cpu_expanded render_gpu_expanded render_network_expanded render_storage_expanded render_systemd_expanded render_thermal_expanded)
+    local row=4 last_row=3 prefix=$frame
     PUT_EDGE=$COLS
-    case "$FOCUSED_PANEL" in
-        1) render_cpu_expanded     "$content_start" "$COLS" "$max_h" ;;
-        2) render_gpu_expanded     "$content_start" "$COLS" "$max_h" ;;
-        3) render_network_expanded "$content_start" "$COLS" "$max_h" ;;
-        4) render_storage_expanded "$content_start" "$COLS" "$max_h" ;;
-        5) render_systemd_expanded "$content_start" "$COLS" "$max_h" ;;
-        6) render_thermal_expanded "$content_start" "$COLS" "$max_h" ;;
-    esac
-    PUT_EDGE=0
-    return 0
+    render_panel_header 3 2 "$((COLS-2))" "${titles[FOCUSED_PANEL]} - Detailed"
+    "${body[FOCUSED_PANEL]}"
+    PANEL_SCROLL_MAX=$((last_row - (ROWS - 2)))
+    (( PANEL_SCROLL_MAX >= 0 )) || PANEL_SCROLL_MAX=0
+    if (( PANEL_SCROLL > PANEL_SCROLL_MAX )); then
+        # A resize or a shorter live list can move the viewport beyond the last row.
+        PANEL_SCROLL=$PANEL_SCROLL_MAX
+        row=4; last_row=3; frame=$prefix
+        render_panel_header 3 2 "$((COLS-2))" "${titles[FOCUSED_PANEL]} - Detailed"
+        "${body[FOCUSED_PANEL]}"
+    fi
 }
 
 render() {
-    clear_content
-    render_header
-    if (( FOCUSED_PANEL == 0 )); then
-        render_overview
+    local frame=$'\e[2J\e[H' degrees='°C' rule=─ load_avg field
+    # In a single-byte locale Bash cannot measure multibyte glyphs as cells.
+    if (( ${#rule} != 1 )); then rule=-; degrees=' C'; fi
+    if (( ROWS < 20 || COLS < 60 )); then
+        local notice='Resize to 60x20 or larger.  q quit'
+        (( COLS <= 0 || ROWS <= 0 )) || frame+=${notice:0:COLS}
     else
-        render_expanded
+        # Keep raw device names usable for file I/O. Only their screen copies are escaped.
+        for field in CPU_BOOST CPU_DRIVER CPU_GOVERNOR CPU_EPP GPU_POWER_LABEL GPU_TEMP_LABEL GPU_DPM NET_IFACE NET_IP NET_POWERSAVE NET_WIFI_BAND NET_WIFI_CHANNEL STOR_FSTYPE STOR_DISK STOR_SCHED SYS_BOOT_TIME; do
+            terminal_literal "${!field}"
+            local "$field=$TERM_LITERAL"
+        done
+        load_avg=$(cpu_load_avg)
+        render_header
+        if (( FOCUSED_PANEL == 0 )); then render_overview; else render_expanded; fi
+        render_statusbar
+        render_footer
     fi
-    render_statusbar
-    render_footer
+    printf '%s' "$frame"
     NEED_REDRAW=0
-    return 0
 }
 
 # ── INPUT HANDLER ──
@@ -1443,24 +1617,29 @@ handle_input() {
     if [[ -n "$FOOTER_NOTE" ]]; then FOOTER_NOTE=""; NEED_REDRAW=1; fi   # any key dismisses it
     case "$key" in
         q|Q) RUNNING=0 ;;
-        0)   FOCUSED_PANEL=0; NEED_REDRAW=1 ;;
+        0)   FOCUSED_PANEL=0; PANEL_SCROLL=0; NEED_REDRAW=1 ;;
         [1-6])
             if (( FOCUSED_PANEL == key )); then
                 FOCUSED_PANEL=0
             else
                 FOCUSED_PANEL="$key"
             fi
-            NEED_REDRAW=1 ;;
-        d|D) DETAIL_LEVEL=$(( (DETAIL_LEVEL + 1) % 2 )); NEED_REDRAW=1 ;;
+            PANEL_SCROLL=0; NEED_REDRAW=1 ;;
+        d|D)
+            if (( FOCUSED_PANEL )); then
+                DETAIL_LEVEL=$((1 - DETAIL_LEVEL)); PANEL_SCROLL=0; NEED_REDRAW=1
+            fi ;;
+        j|J) if (( FOCUSED_PANEL && PANEL_SCROLL < PANEL_SCROLL_MAX )); then PANEL_SCROLL=$((PANEL_SCROLL + 1)); NEED_REDRAW=1; fi ;;
+        k|K) if (( FOCUSED_PANEL && PANEL_SCROLL > 0 )); then PANEL_SCROLL=$((PANEL_SCROLL - 1)); NEED_REDRAW=1; fi ;;
         l|L)
             if (( LOG_ENABLED == 1 )); then
-                LOG_ENABLED=0
+                log_close
             else
                 LOG_ENABLED=1
                 log_init
             fi
             NEED_REDRAW=1 ;;
-        r|R) LAST_COLLECT_MS=0 ;;
+        r|R) LAST_COLLECT_MS=0; PROFILE_TICK=0; HARDWARE_TICK=$PROFILE_EVERY ;;
         $'\x1a') suspend_tui ;;   # Ctrl-Z
         +|=) (( INTERVAL < 10 )) && INTERVAL=$((INTERVAL + 1)); NEED_REDRAW=1 ;;
         -)   (( INTERVAL > 1 )) && INTERVAL=$((INTERVAL - 1)); NEED_REDRAW=1 ;;
@@ -1469,16 +1648,17 @@ handle_input() {
             case "$seq" in
                 "[") swallow_csi ;;                      # arrows, F5-F12, modified keys
                 O)   read -rsn1 -t 0.05 seq || true ;;   # SS3: F1-F4 and the keypad
-                *)   FOCUSED_PANEL=0; NEED_REDRAW=1 ;;   # a lone Esc
+                *)   FOCUSED_PANEL=0; PANEL_SCROLL=0; NEED_REDRAW=1
+                     [[ -z "$seq" ]] || handle_input "$seq" ;;
             esac ;;
     esac
     return 0
 }
 
-# Hand the shell a restored terminal, stop, and retake it on fg; an orphaned group never stops
+# Hand the shell a restored terminal, then reacquire it after SIGCONT.
 suspend_tui() {
     term_restore
-    kill -s TSTP "$$"
+    kill -s STOP "$$"
     term_setup
     update_term_size
     return 0
@@ -1499,6 +1679,8 @@ swallow_csi() {
 # EXIT fires on every path, so preserve the status the script is exiting with
 cleanup() {
     local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP TSTP
     RUNNING=0
     term_restore
     exit "$status"
@@ -1507,47 +1689,49 @@ cleanup() {
 # Signals exit 128+N, the domain ry-install and ry-verify certify
 on_signal() {
     local signo=$1
-    RUNNING=0
-    trap - EXIT
-    term_restore
     exit $((128 + signo))
 }
 
 # ── MAIN ──
 main() {
+    terminal_literal "${0##*/}"
+    readonly PROG=$TERM_LITERAL
+    # A file-size limit should make printf return EFBIG so logging can stop cleanly.
+    trap '' XFSZ
+    trap cleanup EXIT
+    trap 'on_signal 1' HUP
+    trap 'on_signal 2' INT
+    trap 'on_signal 15' TERM
     parse_args "$@"
     init_colors
     preflight
     discover_hardware
     FOCUSED_PANEL=$START_PANEL
-    log_init             # before the alternate screen, so a create failure stays readable
+    log_init
 
-    trap cleanup EXIT
-    trap 'on_signal 1' HUP
-    trap 'on_signal 2' INT
-    trap 'on_signal 15' TERM
-    trap update_term_size WINCH
-
+    trap 'RESIZE_PENDING=1' WINCH
     term_setup
+    trap suspend_tui TSTP
 
-    collect_all          # two rounds seed the delta counters
-    sleep 0.3
-    collect_all
-
-    local now key=""
-    while (( RUNNING == 1 )); do
+    local now key rc
+    while (( RUNNING )); do
+        if (( RESIZE_PENDING )); then RESIZE_PENDING=0; update_term_size; fi
         clock_ms
-        now=$CLOCK_MS   # collect_all moves CLOCK_MS; the cadence keys off the tick start
-        if (( now - LAST_COLLECT_MS >= INTERVAL * 1000 )); then
+        now=$CLOCK_MS
+        if (( LAST_COLLECT_MS == 0 || now < LAST_COLLECT_MS || now - LAST_COLLECT_MS >= INTERVAL * 1000 )); then
             collect_all
             log_row
             LAST_COLLECT_MS=$now
             NEED_REDRAW=1
         fi
-        (( NEED_REDRAW == 1 )) && render
+        if (( NEED_REDRAW )); then render; fi
         key=""
         if read -rsn1 -t 0.2 key 2>/dev/null; then
             handle_input "$key"
+        else
+            rc=$?
+            # A timeout or signal returns >128. An input disconnect must end the loop.
+            (( rc > 128 )) || break
         fi
     done
     return 0
